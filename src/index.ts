@@ -101,8 +101,12 @@ async function main(): Promise<void> {
     await runtime.shutdown();
     await server.close();
   });
-  // The client closed stdin / the transport: shut down cleanly too.
+  // The client closed the transport: shut down cleanly too.
   server.server.onclose = () => stop();
+  // stdio EOF: listen on stdin directly as well, so children are terminated
+  // even if the SDK transport never fires `onclose`.
+  process.stdin.once("end", stop);
+  process.stdin.once("close", stop);
 }
 
 /**

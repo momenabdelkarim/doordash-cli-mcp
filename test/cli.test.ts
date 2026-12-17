@@ -38,7 +38,7 @@ describe("parseDdOutput", () => {
 
   it("unwraps an envelope with only a JSON string in content[0].text", () => {
     const out = parseDdOutput(JSON.stringify({ content: [{ type: "text", text: JSON.stringify(body) }], isError: true }));
-    expect(out).toEqual({ value: body, isError: true });
+    expect(out).toEqual({ value: body, isError: true, outer: { isError: true } });
   });
 
   it("accepts the v0.2.6 direct object", () => {

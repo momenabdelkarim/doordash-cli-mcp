@@ -98,9 +98,16 @@ export class ConsumedCarts {
   }
 }
 
-/** Carts seen to be group carts. Group carts are not supported by this server. */
+/**
+ * Carts (and the stores they belong to) seen to be group carts. Group carts
+ * are not supported by this server. A store is never cleared automatically:
+ * once a store is known to have an active group cart, a store-only add
+ * (no `cart_uuid`) is refused for the rest of the process, because dd-cli
+ * could append to that group cart.
+ */
 export class GroupCarts {
   private readonly carts = new Set<string>();
+  private readonly stores = new Set<string>();
 
   has(cartUuid: string): boolean {
     return this.carts.has(canonicalCartId(cartUuid));
@@ -108,5 +115,14 @@ export class GroupCarts {
 
   mark(cartUuid: string): void {
     this.carts.add(canonicalCartId(cartUuid));
+  }
+
+  hasStore(storeId: string | number): boolean {
+    return this.stores.has(String(storeId).trim());
+  }
+
+  markStore(storeId: string | number): void {
+    const id = String(storeId).trim();
+    if (id !== "") this.stores.add(id);
   }
 }

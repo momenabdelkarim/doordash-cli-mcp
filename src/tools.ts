@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { extractCheckoutUrl, validateCheckoutUrl } from "./checkout.js";
-import { flag, opt, type DdCommand, type DdOutcome, type Runtime } from "./runtime.js";
+import { flag, opt, payloadFailure, type DdCommand, type DdOutcome, type Runtime } from "./runtime.js";
 import {
   MAX_OPTION_DEPTH,
   cartItem,
@@ -117,37 +117,69 @@ const GROUP_CART_REFUSED =
   "REFUSED_GROUP_CART: this cart was identified as a GROUP cart. Group carts are not supported by this server: nothing was sent. " +
   "Manage it in the DoorDash app.";
 
+const GROUP_STORE_REFUSED =
+  "REFUSED_GROUP_CART_STORE: this store is known to have an active GROUP cart, so adding items without a cart_uuid could append to it. Nothing was sent. " +
+  "Pass the cart_uuid of a personal cart (see dd_cart_list), or manage the group cart in the DoorDash app.";
+
 /** Refuse to touch a cart already identified as a group cart. */
 function groupCartRefusal(runtime: Runtime, cartUuid: string | undefined): CallToolResult | undefined {
   return cartUuid !== undefined && runtime.groupCarts.has(cartUuid) ? errorResult(GROUP_CART_REFUSED) : undefined;
 }
 
 /**
- * Remember every cart a payload marks as a group cart. `actedOn` is the cart
- * the command targeted (marked too when the payload shows a group cart).
+ * Remember every cart (and store) a payload marks as a group cart.
+ * `actedOn` is the cart the command targeted and `store` the store it
+ * targeted; both are marked too when the payload shows a group cart.
  */
-function noteGroupCarts(runtime: Runtime, data: unknown, actedOn?: string): boolean {
+function noteGroupCarts(runtime: Runtime, data: unknown, actedOn?: string, store?: string | number): boolean {
   const scan = scanGroupCarts(data);
   if (!scan.found) return false;
   for (const id of scan.cartIds) runtime.groupCarts.mark(id);
+  for (const id of scan.storeIds) runtime.groupCarts.markStore(id);
   if (actedOn !== undefined) runtime.groupCarts.mark(actedOn);
+  if (store !== undefined) runtime.groupCarts.markStore(store);
   return true;
 }
 
 /** The cart a mutation response refers to (for new carts created without a cart_uuid). */
 function responseCartId(data: unknown): string | undefined {
   if (!isRecord(data)) return undefined;
-  if (typeof data.cart_uuid === "string") return data.cart_uuid;
-  if (isRecord(data.cart) && typeof data.cart.id === "string") return data.cart.id;
+  if (Object.hasOwn(data, "cart_uuid") && typeof data.cart_uuid === "string") return data.cart_uuid;
+  const cart = Object.hasOwn(data, "cart") ? data.cart : undefined;
+  if (isRecord(cart) && Object.hasOwn(cart, "id") && typeof cart.id === "string") return cart.id;
   return undefined;
+}
+
+/**
+ * Did a `cart remove-item` result positively report success? It must be a
+ * non-empty object with no failure indicator (`success: false`, `error`,
+ * array- or object-valued `errors`), no `item_errors`, and either
+ * `success: true` or a returned `cart` object. `null`, `{}` and anything
+ * else are not proof that the line was removed.
+ */
+export function removalConfirmed(data: unknown): boolean {
+  if (!isRecord(data) || Object.keys(data).length === 0) return false;
+  if (payloadFailure(data) !== undefined) return false;
+  if (countItemErrors(data) > 0) return false;
+  const success = Object.hasOwn(data, "success") ? data.success : undefined;
+  if (success === true) return true;
+  if (success !== undefined) return false;
+  const cart = Object.hasOwn(data, "cart") ? data.cart : undefined;
+  return isRecord(cart) && Object.keys(cart).length > 0;
 }
 
 /**
  * Post-checks for a successful `cart add-items`: group carts and item_errors.
  * Returns an error result when the add was not a clean success.
  */
-function addItemsProblem(runtime: Runtime, data: unknown, cartUuid: string | undefined, prefix: string): CallToolResult | undefined {
-  if (noteGroupCarts(runtime, data, cartUuid ?? responseCartId(data))) {
+function addItemsProblem(
+  runtime: Runtime,
+  data: unknown,
+  cartUuid: string | undefined,
+  prefix: string,
+  storeId?: string | number,
+): CallToolResult | undefined {
+  if (noteGroupCarts(runtime, data, cartUuid ?? responseCartId(data), storeId)) {
     return errorResult(
       `${prefix}GROUP_CART: dd-cli reports this is a group cart. Group carts are not supported; the items MAY have been added. ` +
         "Do not retry. Review the cart in the DoorDash app.",
@@ -493,10 +525,12 @@ const cartAddItems = defineTool({
     return runtime.mutex.runExclusive(async () => {
       const refused = groupCartRefusal(runtime, a.cart_uuid);
       if (refused) return refused;
+      // A store-only add could append to the store's known group cart.
+      if (a.cart_uuid === undefined && runtime.groupCarts.hasStore(a.store_id)) return errorResult(GROUP_STORE_REFUSED);
       runtime.previews.invalidate(a.cart_uuid);
       const outcome = await runtime.execUnlocked({ command: ["cart", "add-items"], args, intentAction: "add items to cart", mutating: true }, signal);
       if (!outcome.ok) return fromOutcome(outcome);
-      return addItemsProblem(runtime, outcome.data, a.cart_uuid, "") ?? okResult(outcome.data, [CART_CHANGED_NOTE]);
+      return addItemsProblem(runtime, outcome.data, a.cart_uuid, "", a.store_id) ?? okResult(outcome.data, [CART_CHANGED_NOTE]);
     });
   },
 });
@@ -544,9 +578,16 @@ const cartUpdateItem = defineTool({
           removed.data,
         );
       }
-      if (noteGroupCarts(runtime, removed.data, a.cart_uuid)) {
+      if (noteGroupCarts(runtime, removed.data, a.cart_uuid, a.store_id)) {
         return errorResult(
           "GROUP_CART: dd-cli reports this is a group cart, which is not supported. The line MAY have been removed; nothing was re-added. Review the cart in the DoorDash app.",
+          removed.data,
+        );
+      }
+      if (!removalConfirmed(removed.data)) {
+        return errorResult(
+          "UNKNOWN_OUTCOME: the removal step did not positively report success (empty, ambiguous or error-bearing result), so nothing was re-added and it was NOT retried. " +
+            "The line MAY or may not have been removed: check dd_cart_show before doing anything else.",
           removed.data,
         );
       }
@@ -574,7 +615,13 @@ const cartUpdateItem = defineTool({
           added.data,
         );
       }
-      const problem = addItemsProblem(runtime, added.data, a.cart_uuid, "PARTIAL_UPDATE: the original line was removed and re-adding reported a problem. ");
+      const problem = addItemsProblem(
+        runtime,
+        added.data,
+        a.cart_uuid,
+        "PARTIAL_UPDATE: the original line was removed and re-adding reported a problem. ",
+        a.store_id,
+      );
       if (problem) return problem;
       return okResult({ removed: removed.data, added: added.data }, [CART_CHANGED_NOTE]);
     });
@@ -743,7 +790,8 @@ const orderPreview = defineTool({
         runtime.previews.invalidate(a.cart_uuid);
         return fromOutcome(outcome);
       }
-      const check = validatePreviewQuote(outcome.data, budgetRequested);
+      // The quote must be for THIS cart: a quote naming another cart never counts.
+      const check = validatePreviewQuote(outcome.data, budgetRequested, a.cart_uuid);
       if (!check.ok) {
         runtime.previews.invalidate(a.cart_uuid);
         if (check.groupCart) noteGroupCarts(runtime, outcome.data, a.cart_uuid);

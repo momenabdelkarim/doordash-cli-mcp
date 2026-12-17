@@ -482,7 +482,7 @@ describe("group carts are rejected", () => {
   it("a personal cart with group_cart_url: null is not a group cart", () => {
     expect(scanGroupCarts({ cart: { id: C, group_cart_url: null, is_group_cart: false } }).found).toBe(false);
     expect(scanGroupCarts({ cart: { id: C, group_cart_url: "" } }).found).toBe(false);
-    expect(scanGroupCarts({ cart: { id: C, isGroupCart: true } })).toEqual({ found: true, cartIds: [C] });
+    expect(scanGroupCarts({ cart: { id: C, isGroupCart: true } })).toEqual({ found: true, cartIds: [C], storeIds: [] });
   });
 });
 

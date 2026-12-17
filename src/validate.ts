@@ -1,4 +1,4 @@
-import type { QuoteSummary } from "./state.js";
+import { canonicalCartId, type QuoteSummary } from "./state.js";
 import { payloadFailure } from "./runtime.js";
 
 /**
@@ -10,6 +10,11 @@ const MAX_SCAN_DEPTH = 16;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Own (never inherited) property of an untrusted record. */
+function own(v: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(v, key) ? v[key] : undefined;
 }
 
 function normaliseKey(key: string): string {
@@ -52,11 +57,26 @@ function isGroupMarker(key: string, value: unknown): boolean {
   return false;
 }
 
+function idString(v: unknown): string | undefined {
+  if (typeof v === "string" && v.trim() !== "") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return String(v);
+  return undefined;
+}
+
 function recordCartId(r: Record<string, unknown>): string | undefined {
   for (const k of ["cart_uuid", "cart_id", "uuid", "id"]) {
-    const v = r[k];
+    const v = own(r, k);
     if (typeof v === "string" && v.trim() !== "") return v;
   }
+  return undefined;
+}
+
+/** The store a group-cart record belongs to (`store_id`, or `store.id` / `store.store_id`). */
+function recordStoreId(r: Record<string, unknown>): string | undefined {
+  const direct = idString(own(r, "store_id"));
+  if (direct !== undefined) return direct;
+  const store = own(r, "store");
+  if (isRecord(store)) return idString(own(store, "store_id")) ?? idString(own(store, "id"));
   return undefined;
 }
 
@@ -65,11 +85,14 @@ export interface GroupCartScan {
   readonly found: boolean;
   /** Cart ids of the records that carried the marker (when they had one). */
   readonly cartIds: readonly string[];
+  /** Store ids of the records that carried the marker (when they had one). */
+  readonly storeIds: readonly string[];
 }
 
 /** Look for group-cart indicators anywhere in a payload. */
 export function scanGroupCarts(value: unknown): GroupCartScan {
   const ids = new Set<string>();
+  const stores = new Set<string>();
   let found = false;
   const walk = (v: unknown, depth: number): void => {
     if (depth > MAX_SCAN_DEPTH) return;
@@ -84,11 +107,13 @@ export function scanGroupCarts(value: unknown): GroupCartScan {
       found = true;
       const id = recordCartId(v);
       if (id !== undefined) ids.add(id);
+      const store = recordStoreId(v);
+      if (store !== undefined) stores.add(store.trim());
     }
     for (const x of Object.values(v)) walk(x, depth + 1);
   };
   walk(value, 0);
-  return { found, cartIds: [...ids] };
+  return { found, cartIds: [...ids], storeIds: [...stores] };
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +150,36 @@ export function countItemErrors(value: unknown): number {
 
 const BUDGET_KEY_RE = /budget|expense|work_benefit|corporate|company_paid|employer|dashpass_for_work|ddfb|business_profile/;
 
-/** Does any key in the payload indicate a work budget / expense program with a non-empty value? */
+/** Keys whose STRING value names how the order is paid / funded. */
+const PAYMENT_CONTEXT_KEY_RE = /payment|funding|fund|billing|tender|pay_|_pay|method|source|program|benefit|budget|account_type|profile_type|wallet|instrument/;
+
+/** Values (normalised to snake case) that name a work / corporate / company budget or benefit. */
+const BUDGET_VALUE_RE =
+  /(?:^|_)(?:work|corporate|corp|company|employer|business|enterprise|expense)(?:_|$)|budget|benefit|ddfb|dashpass_for_work|for_work|expensed/;
+
+function normaliseValue(value: string): string {
+  return value
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/** Does a string value under a payment-related key name a work budget / benefit (`"WORK_BUDGET"`, `"company_budget"`, …)? */
+export function isBudgetValue(key: string, value: unknown): boolean {
+  if (typeof value !== "string" || value.trim() === "") return false;
+  if (!PAYMENT_CONTEXT_KEY_RE.test(normaliseKey(key))) return false;
+  return BUDGET_VALUE_RE.test(normaliseValue(value));
+}
+
+/**
+ * Does the payload indicate a work budget / expense program? Matches a
+ * budget-like KEY with a non-empty value, or a payment-related key
+ * (`payment_method_type`, `funding_source`, `budget_type`, …) whose STRING
+ * value names a work / corporate / company budget or benefit
+ * (case-insensitive).
+ */
 export function mentionsBudget(value: unknown): boolean {
   let found = false;
   const walk = (v: unknown, depth: number): void => {
@@ -136,7 +190,7 @@ export function mentionsBudget(value: unknown): boolean {
     }
     if (!isRecord(v)) return;
     for (const [k, x] of Object.entries(v)) {
-      if (BUDGET_KEY_RE.test(normaliseKey(k)) && nonEmpty(x)) {
+      if ((BUDGET_KEY_RE.test(normaliseKey(k)) && nonEmpty(x)) || isBudgetValue(k, x)) {
         found = true;
         return;
       }
@@ -161,21 +215,57 @@ function reject(reason: string, groupCart = false): QuoteCheck {
 
 function cents(v: unknown): number | undefined {
   if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return v;
-  if (isRecord(v)) return cents(v.unit_amount);
+  if (isRecord(v)) return cents(own(v, "unit_amount"));
   return undefined;
 }
 
 function fulfillmentOf(cart: Record<string, unknown>): "delivery" | "pickup" | "conflict" | undefined {
   let fromType: "delivery" | "pickup" | "unknown" | undefined;
-  if (typeof cart.fulfillment_type === "string") {
-    const t = cart.fulfillment_type.trim().toUpperCase();
+  const type = own(cart, "fulfillment_type");
+  if (typeof type === "string") {
+    const t = type.trim().toUpperCase();
     fromType = t === "DELIVERY" ? "delivery" : t === "PICKUP" ? "pickup" : "unknown";
   }
   let fromFlag: "delivery" | "pickup" | undefined;
-  if (typeof cart.is_consumer_pickup === "boolean") fromFlag = cart.is_consumer_pickup ? "pickup" : "delivery";
+  const pickup = own(cart, "is_consumer_pickup");
+  if (typeof pickup === "boolean") fromFlag = pickup ? "pickup" : "delivery";
   if (fromType === "unknown") return "conflict";
   if (fromType !== undefined && fromFlag !== undefined && fromType !== fromFlag) return "conflict";
   return fromType ?? fromFlag;
+}
+
+/** Keys that hold the cart's own id directly on a record. */
+const CART_ID_KEYS = ["cart_uuid", "cart_id", "order_cart_id", "order_cart_uuid"] as const;
+/** Sub-objects that ARE the cart (their `id` / `uuid` is the cart id). */
+const CART_OBJECT_KEYS = ["cart", "order_cart"] as const;
+
+/**
+ * Every cart identifier the preview payload states: `cart_uuid` /
+ * `cart_id` / `order_cart_id` on the payload, its `quote` and the
+ * quote's `store_order_cart`, plus `id` / `uuid` / `cart_uuid` / `cart_id`
+ * of a `cart` / `order_cart` object at either level.
+ */
+export function quoteCartIds(data: Record<string, unknown>): string[] {
+  const ids: string[] = [];
+  const add = (v: unknown): void => {
+    const id = idString(v);
+    if (id !== undefined) ids.push(id);
+  };
+  const fromRecord = (r: Record<string, unknown>): void => {
+    for (const k of CART_ID_KEYS) add(own(r, k));
+    for (const k of CART_OBJECT_KEYS) {
+      const c = own(r, k);
+      if (isRecord(c)) for (const ck of ["id", "uuid", "cart_uuid", "cart_id"]) add(own(c, ck));
+    }
+  };
+  fromRecord(data);
+  const quote = own(data, "quote");
+  if (isRecord(quote)) {
+    fromRecord(quote);
+    const soc = own(quote, "store_order_cart");
+    if (isRecord(soc)) for (const k of CART_ID_KEYS) add(own(soc, k));
+  }
+  return ids;
 }
 
 /**
@@ -184,25 +274,37 @@ function fulfillmentOf(cart: Record<string, unknown>): "delivery" | "pickup" | "
  * `net_total_before_tip`, a `store_order_cart`, and an unambiguous
  * fulfillment mode) counts. Empty output, `{}`, `{"error": …}`,
  * `success: false`, text-only output and any other unknown shape fail.
+ * Only OWN properties are read (an inherited / `__proto__` quote never
+ * counts). When `expectedCartUuid` is given, every cart id the payload
+ * states must match it (canonically), so a quote for another cart can never
+ * authorize checkout or submit on this one.
  */
-export function validatePreviewQuote(data: unknown, budgetRequested: boolean): QuoteCheck {
+export function validatePreviewQuote(data: unknown, budgetRequested: boolean, expectedCartUuid?: string): QuoteCheck {
   if (!isRecord(data)) return reject("dd-cli returned no JSON object");
   if (Object.keys(data).length === 0) return reject("dd-cli returned an empty object");
-  if ("text" in data && Object.keys(data).length === 1) return reject("dd-cli returned text instead of a quote");
-  if ("success" in data && data.success !== true) return reject("dd-cli did not report success");
+  if (Object.hasOwn(data, "text") && Object.keys(data).length === 1) return reject("dd-cli returned text instead of a quote");
+  if (Object.hasOwn(data, "success") && own(data, "success") !== true) return reject("dd-cli did not report success");
   const failure = payloadFailure(data);
   if (failure !== undefined) return reject(`dd-cli reported an error (${failure})`);
   if (scanGroupCarts(data).found) return reject("this is a GROUP cart, which this server does not support", true);
 
-  const quote = data.quote;
+  const quote = own(data, "quote");
   if (!isRecord(quote)) return reject("the response has no quote");
-  const totalCents = cents(quote.net_total_before_tip);
+  if (Object.hasOwn(quote, "success") && own(quote, "success") !== true) return reject("the quote does not report success");
+  if (payloadFailure(quote) !== undefined) return reject("the quote reports an error");
+  const totalCents = cents(own(quote, "net_total_before_tip"));
   if (totalCents === undefined) return reject("the quote has no valid net_total_before_tip amount");
-  const cart = quote.store_order_cart;
+  const cart = own(quote, "store_order_cart");
   if (!isRecord(cart)) return reject("the quote has no store_order_cart");
   const fulfillment = fulfillmentOf(cart);
   if (fulfillment === undefined) return reject("the quote does not state delivery or pickup");
   if (fulfillment === "conflict") return reject("the quote's fulfillment mode is unrecognised or contradictory");
+  if (expectedCartUuid !== undefined) {
+    const expected = canonicalCartId(expectedCartUuid);
+    if (quoteCartIds(data).some((id) => canonicalCartId(id) !== expected)) {
+      return reject("the quote is for a different cart than the one requested");
+    }
+  }
 
   return { ok: true, quote: { fulfillment, totalCents, budgetBacked: budgetRequested || mentionsBudget(data) } };
 }

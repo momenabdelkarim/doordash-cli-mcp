@@ -71,11 +71,26 @@ function present(v: unknown): boolean {
   return true;
 }
 
+/** Own (never inherited) property of an untrusted record. */
+function own(v: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(v, key) ? v[key] : undefined;
+}
+
 function firstMessage(v: Record<string, unknown>): string | undefined {
-  const candidates: unknown[] = [v.message, v.error, isRecord(v.error) ? v.error.message : undefined, v.detail];
-  if (Array.isArray(v.errors)) {
-    const e0: unknown = v.errors[0];
-    candidates.push(e0, isRecord(e0) ? e0.message : undefined);
+  const error = own(v, "error");
+  const errors = own(v, "errors");
+  const candidates: unknown[] = [own(v, "message"), error, isRecord(error) ? own(error, "message") : undefined, own(v, "detail")];
+  if (Array.isArray(errors)) {
+    const e0: unknown = errors[0];
+    candidates.push(e0, isRecord(e0) ? own(e0, "message") : undefined);
+  } else if (isRecord(errors)) {
+    // Object-valued errors: `{"errors": {"item": "unavailable"}}` / `{"errors": {"item": {"message": …}}}`.
+    for (const key of Object.keys(errors)) {
+      const e = errors[key];
+      candidates.push(e, isRecord(e) ? own(e, "message") : undefined);
+    }
+  } else {
+    candidates.push(errors);
   }
   for (const c of candidates) if (typeof c === "string" && c.trim() !== "") return c;
   return undefined;
@@ -83,22 +98,50 @@ function firstMessage(v: Record<string, unknown>): string | undefined {
 
 /**
  * Operation-level failure reported inside an exit-0 payload: `success: false`,
- * `isError: true`, a non-empty `error`, or a non-empty `errors` array.
- * Returns a short, redacted reason, or undefined when the payload does not
- * report a failure.
+ * `isError: true`, a non-empty `error`, or a non-empty `errors` value (array,
+ * object or string). Only OWN properties count. Returns a short, redacted
+ * reason, or undefined when the payload does not report a failure.
  */
 export function payloadFailure(value: unknown): string | undefined {
   const records: Record<string, unknown>[] = [];
   if (isRecord(value)) {
     records.push(value);
-    if (Array.isArray(value.blocks)) for (const b of value.blocks) if (isRecord(b)) records.push(b);
+    const blocks = own(value, "blocks");
+    if (Array.isArray(blocks)) for (const b of blocks) if (isRecord(b)) records.push(b);
   }
   for (const r of records) {
-    const failed = r.success === false || r.isError === true || present(r.error) || (Array.isArray(r.errors) && r.errors.length > 0);
+    const failed = own(r, "success") === false || own(r, "isError") === true || present(own(r, "error")) || present(own(r, "errors"));
     if (!failed) continue;
     const msg = firstMessage(r);
     return msg === undefined ? "no details were given" : redactedHead(msg.replace(/[\u0000-\u001f\u007f]+/g, " "), 300);
   }
+  return undefined;
+}
+
+/**
+ * An exit-0 mutation result that says nothing either way: `null`, `{}`, `[]`,
+ * an empty string, or a text-only result with no text. We cannot tell
+ * whether the change was applied.
+ */
+export function isAmbiguousPayload(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (isRecord(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 0) return true;
+    if (keys.length === 1 && keys[0] === "text") {
+      const t = value.text;
+      return typeof t !== "string" || t.trim() === "";
+    }
+  }
+  return false;
+}
+
+/** All free text of a text-only result (`{text}` or `{blocks:[{text}…]}`), or undefined if it carries structure. */
+function textOnly(value: unknown): string | undefined {
+  if (!isRecord(value)) return typeof value === "string" ? value : undefined;
+  const keys = Object.keys(value);
+  if (keys.length === 1 && keys[0] === "text" && typeof value.text === "string") return value.text;
   return undefined;
 }
 
@@ -262,6 +305,10 @@ export class Runtime {
       const data = this.sanitize(parsed.value, cmd);
       const failure = payloadFailure(parsed.value);
       if (failure !== undefined) {
+        // An exit-0 failure that reads like a transport error may still have landed server-side.
+        if (cmd.mutating && TRANSPORT_FAILURE_RE.test(failure)) {
+          return { ...unknownIfMutating(`exited 0 but reported a transport-level failure (${this.scrubText(failure)})`), data };
+        }
         return {
           ok: false,
           unknownOutcome: false,
@@ -270,6 +317,15 @@ export class Runtime {
             (cmd.mutating ? " The request may have partly applied: inspect state (dd_cart_show / dd_cart_list) before trying again." : ""),
           data,
         };
+      }
+      if (cmd.mutating) {
+        // Exit 0 with an empty / ambiguous payload, or text that reads like a
+        // transport failure: we cannot tell whether the change was applied.
+        if (isAmbiguousPayload(parsed.value)) return { ...unknownIfMutating("exited 0 but returned an empty or ambiguous result"), data };
+        const t = textOnly(parsed.value);
+        if (t !== undefined && TRANSPORT_FAILURE_RE.test(t)) {
+          return { ...unknownIfMutating("exited 0 but its output reports a transport-level failure"), data };
+        }
       }
       return { ok: true, data };
     }
@@ -287,10 +343,12 @@ export class Runtime {
     if (stderrError?.message) parts.push(this.scrubText(redactedHead(stderrError.message, 500)));
     else if (!parsed && r.stderr.trim()) parts.push(this.scrubText(redactedTail(r.stderr, 500)));
     else if (parsed) {
-      const failure = payloadFailure(parsed.value);
+      // The outer envelope's error is never discarded in favour of structuredContent.
+      const failure = (parsed.outer ? payloadFailure(parsed.outer) : undefined) ?? payloadFailure(parsed.value);
       if (failure !== undefined) parts.push(this.scrubText(failure));
     }
-    const rawDiagnostics = `${stderrError?.code ?? ""} ${stderrError?.message ?? ""} ${parsed ? "" : r.stderr}`;
+    const parsedFailure = parsed ? ((parsed.outer ? payloadFailure(parsed.outer) : undefined) ?? payloadFailure(parsed.value) ?? "") : "";
+    const rawDiagnostics = `${stderrError?.code ?? ""} ${stderrError?.message ?? ""} ${parsed ? parsedFailure : r.stderr}`;
     // A mutation that failed with a transport-level error may still have landed server-side.
     const unknownOutcome = cmd.mutating && TRANSPORT_FAILURE_RE.test(rawDiagnostics);
     if (unknownOutcome) {
