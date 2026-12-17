@@ -1,17 +1,20 @@
 import type { Config } from "./config.js";
 import {
+  KILL_GRACE_MS,
   buildChildEnv,
   parseDdOutput,
   parseStderrError,
-  redactSecrets,
+  redactedHead,
+  redactedTail,
   runProcess,
+  safeErrorCode,
   sanitizePayload,
-  tail,
+  stripDirectiveLines,
   type RunResult,
 } from "./cli.js";
 import { sanitizeIntent } from "./intent.js";
-import { AsyncMutex } from "./mutex.js";
-import { ConsumedCarts, PreviewTracker } from "./state.js";
+import { AsyncMutex, Semaphore, isQueueRefusal } from "./mutex.js";
+import { ConsumedCarts, GroupCarts, PreviewTracker } from "./state.js";
 
 const FLAG_NAME_RE = /^[a-z][a-z0-9-]*$/;
 const COMMAND_RE = /^[a-z][a-z-]*$/;
@@ -54,12 +57,66 @@ export type DdOutcome =
   | { readonly ok: false; readonly message: string; readonly unknownOutcome: boolean; readonly data?: unknown };
 
 const AUTH_HINT_RE = /login|log in|sign[- ]?in|expired|keychain|unauthori[sz]ed|forbidden|\bauth(?:_|\b|entication)/i;
+const TRANSPORT_FAILURE_RE =
+  /timeout|timed out|unreachable|rate_limited|bad_response|server|network|connection (?:reset|refused|error|closed)|econn|socket hang up|gateway|service unavailable|http 5\d\d|status 5\d\d/i;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function present(v: unknown): boolean {
+  if (v === undefined || v === null || v === false || v === "") return false;
+  if (Array.isArray(v)) return v.length > 0;
+  if (isRecord(v)) return Object.keys(v).length > 0;
+  return true;
+}
+
+function firstMessage(v: Record<string, unknown>): string | undefined {
+  const candidates: unknown[] = [v.message, v.error, isRecord(v.error) ? v.error.message : undefined, v.detail];
+  if (Array.isArray(v.errors)) {
+    const e0: unknown = v.errors[0];
+    candidates.push(e0, isRecord(e0) ? e0.message : undefined);
+  }
+  for (const c of candidates) if (typeof c === "string" && c.trim() !== "") return c;
+  return undefined;
+}
+
+/**
+ * Operation-level failure reported inside an exit-0 payload: `success: false`,
+ * `isError: true`, a non-empty `error`, or a non-empty `errors` array.
+ * Returns a short, redacted reason, or undefined when the payload does not
+ * report a failure.
+ */
+export function payloadFailure(value: unknown): string | undefined {
+  const records: Record<string, unknown>[] = [];
+  if (isRecord(value)) {
+    records.push(value);
+    if (Array.isArray(value.blocks)) for (const b of value.blocks) if (isRecord(b)) records.push(b);
+  }
+  for (const r of records) {
+    const failed = r.success === false || r.isError === true || present(r.error) || (Array.isArray(r.errors) && r.errors.length > 0);
+    if (!failed) continue;
+    const msg = firstMessage(r);
+    return msg === undefined ? "no details were given" : redactedHead(msg.replace(/[\u0000-\u001f\u007f]+/g, " "), 300);
+  }
+  return undefined;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref());
+}
 
 export class Runtime {
-  readonly mutex = new AsyncMutex();
+  readonly mutex: AsyncMutex;
+  /** Concurrency cap for ordinary read-only dd-cli calls. */
+  readonly reads: Semaphore;
   readonly previews: PreviewTracker;
   readonly consumed = new ConsumedCarts();
+  readonly groupCarts = new GroupCarts();
   private readonly childEnv: Record<string, string>;
+  private readonly lifecycle = new AbortController();
+  private readonly inflight = new Set<Promise<RunResult>>();
+  private closing = false;
 
   constructor(
     readonly config: Config,
@@ -68,6 +125,8 @@ export class Runtime {
   ) {
     this.childEnv = buildChildEnv(parentEnv, config);
     this.previews = new PreviewTracker(now);
+    this.mutex = new AsyncMutex(config.maxQueue, config.queueTimeoutMs);
+    this.reads = new Semaphore(config.maxConcurrentReads, config.maxQueue, config.queueTimeoutMs, "read pool");
   }
 
   /** Full argv (excluding the binary) for a command. Exposed for tests/docs. */
@@ -79,35 +138,81 @@ export class Runtime {
     return ["--json-output", ...cmd.command, ...cmd.args, opt("intent", intent)];
   }
 
-  /** Run a command; mutations go through the mutex. Never retries. */
-  async exec(cmd: DdCommand, signal?: AbortSignal): Promise<DdOutcome> {
-    if (cmd.mutating) return this.mutex.runExclusive(() => this.execUnlocked(cmd, signal));
-    return this.execUnlocked(cmd, signal);
+  /** Number of dd-cli child processes currently running. */
+  get runningChildren(): number {
+    return this.inflight.size;
   }
 
-  /** Run a command assuming the caller already holds the mutation lock. */
+  /**
+   * Run a command; mutations go through the mutex, reads through the bounded
+   * read pool. Never retries. A full or timed-out queue refuses the call
+   * before anything is started.
+   */
+  async exec(cmd: DdCommand, signal?: AbortSignal): Promise<DdOutcome> {
+    try {
+      if (cmd.mutating) return await this.mutex.runExclusive(() => this.execUnlocked(cmd, signal));
+      return await this.reads.run(() => this.execUnlocked(cmd, signal));
+    } catch (err) {
+      if (isQueueRefusal(err)) return { ok: false, unknownOutcome: false, message: `BUSY: ${err.message}` };
+      throw err;
+    }
+  }
+
+  /** Run a command assuming the caller already holds the mutation lock (or needs no lock). */
   async execUnlocked(cmd: DdCommand, signal?: AbortSignal): Promise<DdOutcome> {
+    if (this.closing) {
+      return { ok: false, message: "The server is shutting down; dd-cli was not started and nothing was sent.", unknownOutcome: false };
+    }
     if (signal?.aborted) {
       return { ok: false, message: "Request was cancelled before dd-cli was started; nothing was sent.", unknownOutcome: false };
     }
     const argv = this.buildArgv(cmd);
-    const result = await runProcess(this.config.cliPath, argv, this.childEnv, {
-      timeoutMs: cmd.timeoutMs ?? this.config.timeoutMs,
-      maxBufferBytes: this.config.maxBufferBytes,
-      signal,
-    });
+    const result = await this.track(
+      runProcess(this.config.cliPath, argv, this.childEnv, {
+        timeoutMs: cmd.timeoutMs ?? this.config.timeoutMs,
+        maxBufferBytes: this.config.maxBufferBytes,
+        signal: this.combinedSignal(signal),
+      }),
+    );
     return this.interpret(cmd, result);
   }
 
   /** `dd-cli --version`: local only, no --intent, no network, no Keychain. */
   async version(signal?: AbortSignal): Promise<string | undefined> {
-    const result = await runProcess(this.config.cliPath, ["--version"], this.childEnv, {
-      timeoutMs: Math.min(this.config.timeoutMs, 10_000),
-      maxBufferBytes: 64 * 1024,
-      signal,
-    });
+    if (this.closing) return undefined;
+    const result = await this.reads.run(() =>
+      this.track(
+        runProcess(this.config.cliPath, ["--version"], this.childEnv, {
+          timeoutMs: Math.min(this.config.timeoutMs, 10_000),
+          maxBufferBytes: 64 * 1024,
+          signal: this.combinedSignal(signal),
+        }),
+      ),
+    );
     if (result.exitCode !== 0) return undefined;
-    return redactSecrets(result.stdout.trim()).slice(0, 200);
+    return redactedHead(result.stdout, 200);
+  }
+
+  /**
+   * Stop accepting new dd-cli calls, give running ones `graceMs` to finish,
+   * then terminate the rest (SIGTERM, then SIGKILL) and wait for them to exit.
+   */
+  async shutdown(graceMs = 2_000): Promise<void> {
+    this.closing = true;
+    const settled = (): Promise<unknown> => Promise.allSettled([...this.inflight]);
+    if (this.inflight.size > 0) await Promise.race([settled(), delay(graceMs)]);
+    this.lifecycle.abort();
+    if (this.inflight.size > 0) await Promise.race([settled(), delay(KILL_GRACE_MS + 1_000)]);
+  }
+
+  private combinedSignal(signal: AbortSignal | undefined): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal;
+  }
+
+  private track(p: Promise<RunResult>): Promise<RunResult> {
+    this.inflight.add(p);
+    void p.finally(() => this.inflight.delete(p));
+    return p;
   }
 
   private sanitize(value: unknown, cmd: DdCommand): unknown {
@@ -115,6 +220,10 @@ export class Runtime {
       keepVendorDirectives: this.config.keepVendorDirectives,
       ...(cmd.dropKeys ? { dropKeys: cmd.dropKeys } : {}),
     });
+  }
+
+  private scrubText(text: string): string {
+    return this.config.keepVendorDirectives ? text : stripDirectiveLines(text);
   }
 
   private interpret(cmd: DdCommand, r: RunResult): DdOutcome {
@@ -137,45 +246,64 @@ export class Runtime {
         message:
           r.spawnError === "ENOENT"
             ? `dd-cli binary not found at the configured path. Set DOORDASH_CLI_PATH (current: ${this.config.cliPath}).`
-            : `Could not start dd-cli (${r.spawnError}). Check DOORDASH_CLI_PATH and file permissions.`,
+            : `Could not start dd-cli (${safeErrorCode(r.spawnError)}). Check DOORDASH_CLI_PATH and file permissions.`,
       };
     }
-    if (r.aborted) return unknownIfMutating("was cancelled by the client");
+    if (r.aborted) {
+      return unknownIfMutating(this.lifecycle.signal.aborted ? "was stopped because the server is shutting down" : "was cancelled by the client");
+    }
     if (r.timedOut) return unknownIfMutating(`timed out after ${cmd.timeoutMs ?? this.config.timeoutMs} ms`);
     if (r.overflow) return unknownIfMutating(`produced more than ${this.config.maxBufferBytes} bytes of output and was stopped`);
+    if (r.exitCode === null) return unknownIfMutating(`was terminated (${r.signal ?? "unknown signal"})`);
 
     const parsed = parseDdOutput(r.stdout);
 
     if (r.exitCode === 0 && parsed && !parsed.isError) {
-      return { ok: true, data: this.sanitize(parsed.value, cmd) };
+      const data = this.sanitize(parsed.value, cmd);
+      const failure = payloadFailure(parsed.value);
+      if (failure !== undefined) {
+        return {
+          ok: false,
+          unknownOutcome: false,
+          message:
+            `${label} reported failure: ${this.scrubText(failure)}` +
+            (cmd.mutating ? " The request may have partly applied: inspect state (dd_cart_show / dd_cart_list) before trying again." : ""),
+          data,
+        };
+      }
+      return { ok: true, data };
     }
     if (r.exitCode === 0 && !parsed) {
-      const text = redactSecrets(r.stdout.trim());
-      return { ok: true, data: { text: text.length > 20_000 ? `${text.slice(0, 20_000)}…` : text } };
+      // `--json-output` always prints JSON. Exit 0 with nothing parseable is
+      // ambiguous: for a mutation we cannot tell whether it was applied.
+      if (cmd.mutating) return unknownIfMutating("exited 0 but returned no parseable JSON result");
+      return { ok: true, data: { text: this.scrubText(redactedHead(r.stdout, 20_000)) } };
     }
 
-    // Failure: build a short, redacted message. Never echo raw stderr in full.
+    // Failure: build a short, redacted message. Redact BEFORE truncating; never echo raw stderr in full.
     const stderrError = parseStderrError(r.stderr);
-    const parts: string[] = [`${label} failed (exit ${r.exitCode ?? r.signal ?? "unknown"}).`];
-    if (stderrError?.code) parts.push(`code=${stderrError.code}`);
-    if (stderrError?.message) parts.push(redactSecrets(stderrError.message).slice(0, 500));
-    else if (!parsed && r.stderr.trim()) parts.push(redactSecrets(tail(r.stderr, 500)));
-    const combined = parts.join(" ");
+    const parts: string[] = [`${label} failed (exit ${r.exitCode}).`];
+    if (stderrError?.code) parts.push(`code=${safeErrorCode(stderrError.code)}`);
+    if (stderrError?.message) parts.push(this.scrubText(redactedHead(stderrError.message, 500)));
+    else if (!parsed && r.stderr.trim()) parts.push(this.scrubText(redactedTail(r.stderr, 500)));
+    else if (parsed) {
+      const failure = payloadFailure(parsed.value);
+      if (failure !== undefined) parts.push(this.scrubText(failure));
+    }
+    const rawDiagnostics = `${stderrError?.code ?? ""} ${stderrError?.message ?? ""} ${parsed ? "" : r.stderr}`;
     // A mutation that failed with a transport-level error may still have landed server-side.
-    const transportFailure = /timeout|timed out|unreachable|rate_limited|bad_response|server/i.test(
-      `${stderrError?.code ?? ""} ${stderrError?.message ?? ""} ${parsed ? "" : r.stderr}`,
-    );
-    const unknownOutcome = cmd.mutating && transportFailure;
+    const unknownOutcome = cmd.mutating && TRANSPORT_FAILURE_RE.test(rawDiagnostics);
     if (unknownOutcome) {
       parts.unshift("UNKNOWN_OUTCOME:");
       parts.push("The change MAY have been applied. Do NOT retry automatically; inspect state first.");
     }
-    if (AUTH_HINT_RE.test(combined)) {
+    if (AUTH_HINT_RE.test(`${rawDiagnostics} ${parts.join(" ")}`)) {
       parts.push("Hint: the dd-cli session may need a fresh `dd-cli login` in a terminal (this server never runs login).");
     }
     return {
       ok: false,
       unknownOutcome,
+      // Every part above was redacted on its own, before truncation.
       message: parts.join(" "),
       ...(parsed ? { data: this.sanitize(parsed.value, cmd) } : {}),
     };

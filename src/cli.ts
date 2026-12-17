@@ -60,7 +60,7 @@ export function buildChildEnv(parent: Env, config: Pick<Config, "forwardAccessTo
   return env;
 }
 
-const KILL_GRACE_MS = 2_000;
+export const KILL_GRACE_MS = 2_000;
 
 export function runProcess(
   file: string,
@@ -167,16 +167,69 @@ export function runProcess(
 // ---------------------------------------------------------------------------
 
 const JWT_RE = /eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
-const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const BEARER_RE = /\b(Bearer)\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}/gi;
+/**
+ * `name=value` / `name: value` / `"name": "value"` for any secret-looking
+ * name: anything ending in `token`, containing `secret`, `password` or
+ * `api_key`.
+ */
 const SECRET_ASSIGN_RE =
-  /\b(DD_CLI_ACCESS_TOKEN|access_token|refresh_token|id_token|guest_token|client_secret|authorization)(["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"',;}]+/gi;
+  /\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key)|x-api-key)(["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"',;}]+/gi;
+/**
+ * Header-style credentials whose value may contain spaces or several
+ * `k=v;` pairs (`Cookie`, `Authorization: Basic …`): redact to the end of
+ * the line / quoted string.
+ */
+const HEADER_SECRET_RE = /\b((?:set-)?cookie|(?:proxy-)?authorization)(["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\r\n"]+/gi;
 
-/** Remove JWTs, bearer tokens and obvious `token=...` assignments from text. */
+/**
+ * Remove JWTs, bearer tokens, cookies and `token=...`-style assignments from
+ * text. Always call this on the FULL text, before any truncation: truncating
+ * first can cut away the `Bearer ` / `token=` marker and leave the secret.
+ */
 export function redactSecrets(text: string): string {
   return text
     .replace(JWT_RE, "[REDACTED_JWT]")
     .replace(BEARER_RE, "$1 [REDACTED]")
+    .replace(HEADER_SECRET_RE, "$1$2[REDACTED]")
     .replace(SECRET_ASSIGN_RE, "$1$2[REDACTED]");
+}
+
+/** Redact first, then keep at most `max` characters from the end. */
+export function redactedTail(text: string, max: number): string {
+  return tail(redactSecrets(text), max);
+}
+
+/** Redact first, then keep at most `max` characters from the start. */
+export function redactedHead(text: string, max: number): string {
+  const t = redactSecrets(text).trim();
+  return t.length <= max ? t : `${t.slice(0, max)}…`;
+}
+
+/** Normalise a JSON key (`sessionToken`, `Session-Token`) to snake case for matching. */
+function normaliseKey(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[-\s.]+/g, "_");
+}
+
+const EXACT_SECRET_KEYS = new Set(["token", "authorization", "cookie", "set_cookie", "api_key", "x_api_key", "apikey", "bearer", "jwt"]);
+
+/** Does this JSON key carry a credential? (`session_token`, `client_secret`, `access_token`, `cookie`, …) */
+export function isSecretKey(key: string): boolean {
+  const k = normaliseKey(key);
+  return (
+    EXACT_SECRET_KEYS.has(k) ||
+    k.endsWith("_token") ||
+    k.endsWith("token") ||
+    k.includes("secret") ||
+    k.includes("password") ||
+    k.includes("passwd") ||
+    k.endsWith("_jwt") ||
+    k.endsWith("_cookie") ||
+    k.endsWith("api_key")
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -223,23 +276,46 @@ export function parseDdOutput(stdout: string): { value: unknown; isError: boolea
   const texts = (parsed.content as Record<string, unknown>[])
     .filter((c) => c.type === "text" && typeof c.text === "string")
     .map((c) => c.text as string);
-  if (texts.length === 1) {
+  // Each block is parsed on its own, so a JSON block carrying
+  // `assistant_instructions` / `widget_*` stays structured and is stripped by
+  // sanitizePayload instead of surviving inside a joined string.
+  const blocks = texts.map(parseTextBlock);
+  if (blocks.length === 1) {
+    const only = blocks[0];
+    return { value: typeof only === "string" ? { text: only } : only, isError };
+  }
+  if (blocks.every((b) => typeof b === "string")) return { value: { text: blocks.join("\n") }, isError };
+  return { value: { blocks: blocks.map((b) => (typeof b === "string" ? { text: b } : b)) }, isError };
+}
+
+/** A text block: structured JSON (object/array) if it parses as such, otherwise plain text. */
+function parseTextBlock(text: string): unknown {
+  const t = text.trim();
+  if (t.startsWith("{") || t.startsWith("[")) {
     try {
-      const inner: unknown = JSON.parse(texts[0] as string);
-      if (typeof inner === "object" && inner !== null) return { value: inner, isError };
+      const inner: unknown = JSON.parse(t);
+      if (typeof inner === "object" && inner !== null) return inner;
     } catch {
       /* plain text */
     }
   }
-  return { value: { text: texts.join("\n") }, isError };
+  return text;
 }
 
 /** Keys that carry vendor directives aimed at the model rather than data. */
 export function isVendorDirectiveKey(key: string): boolean {
-  return key === "assistant_instructions" || key === "widget_type" || key.startsWith("widget_");
+  const k = normaliseKey(key);
+  return k === "assistant_instructions" || k === "widget_type" || k.startsWith("widget_") || k === "widget";
 }
 
-const SECRET_KEYS = new Set(["guest_token", "access_token", "refresh_token", "id_token", "token", "authorization"]);
+/** Lines of free text that carry a vendor directive (e.g. an `assistant_instructions:` line in a text block). */
+const DIRECTIVE_LINE_RE = /^.*\b(?:assistant_instructions|assistantInstructions|widget_[a-z_]+)\b.*$/gim;
+
+/** Remove vendor-directive lines from free text. */
+export function stripDirectiveLines(text: string): string {
+  return text.replace(DIRECTIVE_LINE_RE, "[vendor directive removed]");
+}
+
 const MAX_DEPTH = 64;
 
 export interface SanitizeOptions {
@@ -254,25 +330,51 @@ export interface SanitizeOptions {
  */
 export function sanitizePayload(value: unknown, options: SanitizeOptions, depth = 0): unknown {
   if (depth > MAX_DEPTH) return "[TRUNCATED_DEPTH]";
-  if (typeof value === "string") return redactSecrets(value);
+  if (typeof value === "string") {
+    // A string that is itself serialized JSON is sanitized structurally too.
+    const t = value.trim();
+    if ((t.startsWith("{") || t.startsWith("[")) && t.length <= 1_000_000) {
+      try {
+        const inner: unknown = JSON.parse(t);
+        if (typeof inner === "object" && inner !== null) return JSON.stringify(sanitizePayload(inner, options, depth + 1));
+      } catch {
+        /* plain text */
+      }
+    }
+    const redacted = redactSecrets(value);
+    return options.keepVendorDirectives ? redacted : stripDirectiveLines(redacted);
+  }
   if (Array.isArray(value)) return value.map((v) => sanitizePayload(v, options, depth + 1));
   if (isRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const [key, v] of Object.entries(value)) {
       if (!options.keepVendorDirectives && isVendorDirectiveKey(key)) continue;
       if (options.dropKeys?.has(key)) continue;
-      if (SECRET_KEYS.has(key.toLowerCase())) {
-        out[key] = "[REDACTED]";
+      const safeKey = redactSecrets(key);
+      if (isSecretKey(key)) {
+        out[safeKey] = v === null || v === undefined || v === "" ? v : "[REDACTED]";
         continue;
       }
-      out[redactSecrets(key)] = sanitizePayload(v, options, depth + 1);
+      out[safeKey] = sanitizePayload(v, options, depth + 1);
     }
     return out;
   }
   return value;
 }
 
-/** Parse the v0.2.6 `--json-output` stderr error object, if present. */
+const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+/** A redacted error code, or `[REDACTED]` if it is not a plain short identifier. */
+export function safeErrorCode(code: string): string {
+  const redacted = redactSecrets(code.trim());
+  return SAFE_CODE_RE.test(redacted) ? redacted : "[REDACTED]";
+}
+
+/**
+ * Parse the v0.2.6 `--json-output` stderr error object, if present.
+ * Returns RAW values: callers must pass them through `safeErrorCode` /
+ * `redactedHead` before showing them.
+ */
 export function parseStderrError(stderr: string): { code?: string; message?: string } | undefined {
   for (const line of stderr.split(/\r?\n/).reverse()) {
     const t = line.trim();

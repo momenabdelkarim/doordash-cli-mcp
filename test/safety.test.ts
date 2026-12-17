@@ -27,7 +27,7 @@ describe("order submit registration", () => {
   it("calling it while disabled fails without running dd-cli", async () => {
     const mock = createMockCli();
     const client = await connect(makeRuntime(mock));
-    const res = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 0, confirm_live_charge: true });
+    const res = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 0, confirm_live_charge: true });
     expect(res.isError).toBe(true);
     expect(mock.calls()).toHaveLength(0);
   });
@@ -61,7 +61,7 @@ describe("order submit guards (when opted in)", () => {
     const { mock, client } = await setup();
     await call(client, "dd_order_preview", { cart_uuid: C });
     for (const confirm of [false, "true", undefined]) {
-      const res = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 0, ...(confirm === undefined ? {} : { confirm_live_charge: confirm }) });
+      const res = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 0, ...(confirm === undefined ? {} : { confirm_live_charge: confirm }) });
       expect(res.isError).toBe(true);
     }
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(0);
@@ -71,7 +71,7 @@ describe("order submit guards (when opted in)", () => {
     const { mock, client } = await setup();
     await call(client, "dd_order_preview", { cart_uuid: C });
     for (const tip of [2001, 999_999_999, -1, 5.5]) {
-      const res = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: tip, confirm_live_charge: true });
+      const res = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: tip, confirm_live_charge: true });
       expect(res.isError).toBe(true);
     }
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(0);
@@ -80,16 +80,16 @@ describe("order submit guards (when opted in)", () => {
   it("respects a configured lower tip cap", async () => {
     const { mock, client } = await setup({ DOORDASH_MCP_MAX_TIP_CENTS: "500" });
     await call(client, "dd_order_preview", { cart_uuid: C });
-    expect((await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 600, confirm_live_charge: true })).isError).toBe(true);
+    expect((await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 600, confirm_live_charge: true })).isError).toBe(true);
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(0);
   });
 
   it("requires a fresh preview with matching options", async () => {
     const { mock, client } = await setup();
-    const noPreview = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 300, confirm_live_charge: true });
+    const noPreview = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 300, confirm_live_charge: true });
     expect(text(noPreview)).toMatch(/preview/i);
     await call(client, "dd_order_preview", { cart_uuid: C, no_apply_credits: true });
-    const mismatch = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 300, confirm_live_charge: true });
+    const mismatch = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 300, confirm_live_charge: true });
     expect(text(mismatch)).toMatch(/no_apply_credits/);
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(0);
   });
@@ -98,7 +98,7 @@ describe("order submit guards (when opted in)", () => {
     const { mock, client } = await setup();
     await call(client, "dd_order_preview", { cart_uuid: C });
     await call(client, "dd_cart_remove_item", { cart_uuid: C, cart_item_id: "line_42" });
-    const res = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 300, confirm_live_charge: true });
+    const res = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 300, confirm_live_charge: true });
     expect(res.isError).toBe(true);
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(0);
   });
@@ -106,7 +106,7 @@ describe("order submit guards (when opted in)", () => {
   it("submits once with exact argv (--yes, tip) and refuses a second submit of the same cart", async () => {
     const { mock, client } = await setup();
     await call(client, "dd_order_preview", { cart_uuid: C });
-    const ok = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 300, confirm_live_charge: true });
+    const ok = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 300, confirm_live_charge: true });
     expect(ok.isError).toBeFalsy();
     expect(json(ok).order_uuid).toBe("99999999-2222-4333-8444-555555555555");
     const submits = mock.calls().filter((c) => c.cmd === "order submit");
@@ -114,7 +114,7 @@ describe("order submit guards (when opted in)", () => {
       ["--json-output", "order", "submit", `--cart-uuid=${C}`, "--tip-cents=300", "--yes", "--intent=MCP tool: place order"],
     ]);
     await call(client, "dd_order_preview", { cart_uuid: C });
-    const again = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 300, confirm_live_charge: true });
+    const again = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 300, confirm_live_charge: true });
     expect(again.isError).toBe(true);
     expect(text(again)).toMatch(/already submitted/);
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(1);
@@ -128,13 +128,13 @@ describe("order submit guards (when opted in)", () => {
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 300);
     await expect(
-      client.callTool({ name: "dd_order_submit", arguments: { cart_uuid: C, tip_cents: 0, confirm_live_charge: true } }, undefined, { signal: ac.signal }),
+      client.callTool({ name: "dd_order_submit", arguments: { cart_uuid: C, approved_total_cents: 2137, tip_cents: 0, confirm_live_charge: true } }, undefined, { signal: ac.signal }),
     ).rejects.toThrow();
     await new Promise((r) => setTimeout(r, 300));
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(1);
     // The cart is spent (write-ahead ledger) even though the outcome is unknown.
     await call(client, "dd_order_preview", { cart_uuid: C });
-    const again = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 0, confirm_live_charge: true });
+    const again = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 0, confirm_live_charge: true });
     expect(text(again)).toMatch(/already submitted|unknown outcome/);
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(1);
   });
@@ -143,7 +143,7 @@ describe("order submit guards (when opted in)", () => {
     const mock = createMockCli({ responses: { "order submit": { exitCode: 1, stderr: "Error: CART_SUBMIT_REJECTED\n", rawStdout: "" } } });
     const client = await connect(makeRuntime(mock, SUBMIT_ON));
     await call(client, "dd_order_preview", { cart_uuid: C });
-    const res = await call(client, "dd_order_submit", { cart_uuid: C, tip_cents: 0, confirm_live_charge: true });
+    const res = await call(client, "dd_order_submit", { cart_uuid: C, approved_total_cents: 2137, tip_cents: 0, confirm_live_charge: true });
     expect(res.isError).toBe(true);
     expect(mock.calls().filter((c) => c.cmd === "order submit")).toHaveLength(1);
   });

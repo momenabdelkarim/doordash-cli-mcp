@@ -23,13 +23,14 @@ export function validateCheckoutUrl(raw: unknown): CheckoutUrlCheck {
   } catch {
     return { ok: false, reason: "checkout URL is not a valid absolute URL" };
   }
-  if (url.protocol !== "https:") return { ok: false, reason: `checkout URL must use https (got ${url.protocol})` };
+  // Reasons never echo the untrusted URL or any part of it.
+  if (url.protocol !== "https:") return { ok: false, reason: "checkout URL must use https" };
   if (url.username !== "" || url.password !== "") return { ok: false, reason: "checkout URL must not contain credentials" };
   if (url.port !== "" && url.port !== "443") return { ok: false, reason: "checkout URL must use the default HTTPS port" };
 
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   const allowed = host === ALLOWED_CHECKOUT_DOMAIN || host.endsWith(`.${ALLOWED_CHECKOUT_DOMAIN}`);
-  if (!allowed) return { ok: false, reason: `checkout URL host is not a DoorDash domain (${host})` };
+  if (!allowed) return { ok: false, reason: "checkout URL host is not a DoorDash domain" };
 
   return { ok: true, url: url.toString() };
 }

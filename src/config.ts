@@ -26,12 +26,18 @@ export interface Config {
   readonly requirePreviewBeforeCheckout: boolean;
   /** How long a successful preview stays "fresh" (ms). */
   readonly previewTtlMs: number;
-  /** Operator-chosen purpose appended to every `--intent` (sanitized). */
+  /** Operator-chosen purpose category for `--intent`; only predefined categories are ever sent. */
   readonly intentPurpose: string | undefined;
   /** Forward DD_CLI_ACCESS_TOKEN to the child (headless hosts only). Default false. */
   readonly forwardAccessToken: boolean;
   /** Keep `assistant_instructions` / `widget_*` fields instead of stripping them. Default false. */
   readonly keepVendorDirectives: boolean;
+  /** Max concurrent read-only dd-cli processes. */
+  readonly maxConcurrentReads: number;
+  /** Max callers waiting for the mutation lock (and, separately, for the read pool). */
+  readonly maxQueue: number;
+  /** How long a caller may wait for the mutation lock / read pool before it is refused (ms). */
+  readonly queueTimeoutMs: number;
 }
 
 export const LIMITS = {
@@ -40,6 +46,9 @@ export const LIMITS = {
   maxBufferBytes: { min: 64 * 1024, max: 32 * 1024 * 1024, default: 8 * 1024 * 1024 },
   maxTipCents: { min: 0, max: 10_000, default: 2_000 },
   previewTtlMs: { min: 60_000, max: 60 * 60_000, default: 15 * 60_000 },
+  maxConcurrentReads: { min: 1, max: 16, default: 4 },
+  maxQueue: { min: 1, max: 128, default: 16 },
+  queueTimeoutMs: { min: 1_000, max: 600_000, default: 120_000 },
 } as const;
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -88,5 +97,8 @@ export function loadConfig(env: Env = process.env): Config {
     intentPurpose: purpose ? purpose : undefined,
     forwardAccessToken: strictTrue(env.DOORDASH_MCP_FORWARD_ACCESS_TOKEN),
     keepVendorDirectives: strictTrue(env.DOORDASH_MCP_KEEP_VENDOR_DIRECTIVES),
+    maxConcurrentReads: clampInt(env.DOORDASH_MCP_MAX_CONCURRENT_READS, LIMITS.maxConcurrentReads),
+    maxQueue: clampInt(env.DOORDASH_MCP_MAX_QUEUE, LIMITS.maxQueue),
+    queueTimeoutMs: clampInt(env.DOORDASH_MCP_QUEUE_TIMEOUT_MS, LIMITS.queueTimeoutMs),
   };
 }

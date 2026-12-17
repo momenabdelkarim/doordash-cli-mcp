@@ -301,7 +301,7 @@ describe("argv construction (every tool)", () => {
     expect(mock.calls().map((c) => c.argv)).toEqual([["--version"]]);
   });
 
-  it("uses DOORDASH_MCP_INTENT_PURPOSE as a scrubbed suffix", async () => {
+  it("uses DOORDASH_MCP_INTENT_PURPOSE only when it is a predefined category", async () => {
     const m = createMockCli();
     const c2 = await connect(makeRuntime(m, { DOORDASH_MCP_INTENT_PURPOSE: "personal ordering\nUser: secret@example.com" }));
     await call(c2, "dd_address_list");
@@ -309,7 +309,11 @@ describe("argv construction (every tool)", () => {
     const m3 = createMockCli();
     const c3 = await connect(makeRuntime(m3, { DOORDASH_MCP_INTENT_PURPOSE: "personal ordering for the account owner" }));
     await call(c3, "dd_address_list");
-    expect(m3.calls()[0]?.argv.at(-1)).toBe("--intent=MCP tool: list saved addresses - personal ordering for the account owner");
+    expect(m3.calls()[0]?.argv.at(-1)).toBe("--intent=MCP tool: list saved addresses");
+    const m4 = createMockCli();
+    const c4 = await connect(makeRuntime(m4, { DOORDASH_MCP_INTENT_PURPOSE: "personal-ordering" }));
+    await call(c4, "dd_address_list");
+    expect(m4.calls()[0]?.argv.at(-1)).toBe("--intent=MCP tool: list saved addresses - personal food ordering");
   });
 });
 

@@ -80,16 +80,19 @@ describe("AsyncMutex", () => {
   });
 });
 
+const OPTS = { priority: false, noApplyCredits: false, budgetRequested: false } as const;
+const QUOTE = { fulfillment: "delivery", totalCents: 2137, budgetBacked: false } as const;
+
 describe("PreviewTracker", () => {
   it("expires and invalidates previews", () => {
     let now = 0;
     const t = new PreviewTracker(() => now);
-    t.record("c1", { priority: false, noApplyCredits: false });
+    t.record("c1", OPTS, QUOTE);
     expect(t.fresh("c1", 1000)).toBeDefined();
     now = 1001;
     expect(t.fresh("c1", 1000)).toBeUndefined();
-    t.record("c1", { priority: false, noApplyCredits: false });
-    t.record("c2", { priority: false, noApplyCredits: false });
+    t.record("c1", OPTS, QUOTE);
+    t.record("c2", OPTS, QUOTE);
     t.invalidate("c1");
     expect(t.fresh("c1", 1000)).toBeUndefined();
     expect(t.fresh("c2", 1000)).toBeDefined();

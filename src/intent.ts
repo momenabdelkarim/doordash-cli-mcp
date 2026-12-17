@@ -8,13 +8,14 @@
  * label instead, e.g. `MCP tool: search restaurants - personal use`.
  *
  * - The action label is fixed per tool (never model-supplied).
- * - The optional reason is operator-configured (DOORDASH_MCP_INTENT_PURPOSE),
- *   never taken from a tool call, and is still scrubbed here.
+ * - The optional purpose is operator-configured (DOORDASH_MCP_INTENT_PURPOSE),
+ *   never taken from a tool call, and must be one of the predefined
+ *   categories in `INTENT_PURPOSES`. Anything else (free prose, names,
+ *   addresses, pasted text) is ignored entirely, never forwarded.
  */
 
 export const INTENT_PREFIX = "MCP tool: ";
 export const INTENT_MAX_LENGTH = 100;
-export const INTENT_REASON_MAX_LENGTH = 60;
 
 // Raw input longer than this is treated as pasted content, not a brief reason.
 const RAW_REASON_HARD_LIMIT = 300;
@@ -69,16 +70,38 @@ export function looksLikeTranscript(raw: string): boolean {
   return false;
 }
 
-export function sanitizeIntent(actionLabel: string, optionalBriefReason?: string): string {
+/**
+ * The only purposes that may ever be appended to `--intent`. Keys (or the
+ * labels themselves) are accepted case-insensitively from
+ * DOORDASH_MCP_INTENT_PURPOSE; the fixed label is what is sent.
+ */
+export const INTENT_PURPOSES: Readonly<Record<string, string>> = {
+  personal: "personal use",
+  "personal-ordering": "personal food ordering",
+  household: "household ordering",
+  "work-meal": "work meal ordering",
+  testing: "testing",
+};
+
+/** Resolve an operator-configured purpose to a fixed safe label, or undefined. */
+export function resolveIntentPurpose(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const key = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (key === "" || key.length > 40) return undefined;
+  if (Object.hasOwn(INTENT_PURPOSES, key)) return INTENT_PURPOSES[key];
+  for (const label of Object.values(INTENT_PURPOSES)) {
+    if (label.replace(/\s+/g, "-") === key) return label;
+  }
+  return undefined;
+}
+
+export function sanitizeIntent(actionLabel: string, purpose?: string): string {
   const action = truncateAtWord(scrub(actionLabel).toLowerCase(), INTENT_MAX_LENGTH - INTENT_PREFIX.length) || "request";
   let intent = `${INTENT_PREFIX}${action}`;
 
-  if (optionalBriefReason !== undefined && !looksLikeTranscript(optionalBriefReason)) {
-    const reason = truncateAtWord(scrub(optionalBriefReason), INTENT_REASON_MAX_LENGTH);
-    if (reason.length >= 3) {
-      intent = `${intent} - ${reason}`;
-    }
-  }
+  // Only predefined purpose labels are ever forwarded. Free text is dropped.
+  const label = resolveIntentPurpose(purpose);
+  if (label !== undefined) intent = `${intent} - ${label}`;
 
   return truncateAtWord(intent, INTENT_MAX_LENGTH);
 }

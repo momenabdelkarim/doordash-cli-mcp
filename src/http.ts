@@ -19,6 +19,9 @@ export const HTTP_BIND_HOST = "127.0.0.1";
 export const MCP_PATH = "/mcp";
 export const MIN_TOKEN_LENGTH = 32;
 const MAX_BODY_BYTES = 1024 * 1024;
+/** Authenticated requests processed at once; more get 503 (nothing is started for them). */
+export const DEFAULT_MAX_INFLIGHT_REQUESTS = 16;
+const MAX_CONNECTIONS = 64;
 const LOOPBACK_PEERS = new Set(["127.0.0.1", "::ffff:127.0.0.1", "::1"]);
 
 export interface HttpOptions {
@@ -26,6 +29,8 @@ export interface HttpOptions {
   readonly token: string | undefined;
   /** Extra exact Host header values (e.g. a tunnel hostname that rewrites to loopback). */
   readonly extraAllowedHosts?: readonly string[];
+  /** Cap on concurrently processed authenticated requests (default 16). */
+  readonly maxInflightRequests?: number;
 }
 
 export interface RunningHttpServer {
@@ -99,6 +104,8 @@ async function readBody(req: IncomingMessage): Promise<{ ok: true; value: unknow
 
 export async function startHttpServer(runtime: Runtime, options: HttpOptions): Promise<RunningHttpServer> {
   const token = assertUsableToken(options.token);
+  const maxInflight = Math.max(1, Math.floor(options.maxInflightRequests ?? DEFAULT_MAX_INFLIGHT_REQUESTS));
+  let inflight = 0;
   let boundPort = options.port;
   const extraHosts = (options.extraAllowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter((h) => h !== "");
 
@@ -144,6 +151,20 @@ export async function startHttpServer(runtime: Runtime, options: HttpOptions): P
       send(res, 405, rpcError(-32000, "Method not allowed"), { Allow: "POST" });
       return;
     }
+    // 7. Bounded concurrency: refuse instead of queueing unboundedly.
+    if (inflight >= maxInflight) {
+      send(res, 503, rpcError(-32000, "Server busy: too many concurrent requests"), { "Retry-After": "2" });
+      return;
+    }
+    inflight += 1;
+    let released = false;
+    const releaseSlot = (): void => {
+      if (released) return;
+      released = true;
+      inflight -= 1;
+    };
+    res.on("close", releaseSlot);
+    req.on("error", releaseSlot);
     const body = await readBody(req);
     if (!body.ok) {
       send(res, body.status, rpcError(-32700, body.message));
@@ -171,6 +192,7 @@ export async function startHttpServer(runtime: Runtime, options: HttpOptions): P
   });
   httpServer.headersTimeout = 15_000;
   httpServer.requestTimeout = 180_000;
+  httpServer.maxConnections = MAX_CONNECTIONS;
 
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);

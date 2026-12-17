@@ -83,11 +83,10 @@ async function main(): Promise<void> {
     const extraAllowedHosts = (process.env.DOORDASH_MCP_ALLOWED_HOSTS ?? "").split(",");
     const running = await startHttpServer(runtime, { port, token: process.env.DOORDASH_MCP_HTTP_TOKEN, extraAllowedHosts });
     process.stderr.write(`doordash-cli-mcp ${VERSION}: listening on ${running.url} (bearer auth required)\n`);
-    const shutdown = (): void => {
-      void running.close().then(() => process.exit(0));
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
+    installShutdown(async () => {
+      await running.close();
+      await runtime.shutdown();
+    });
     return;
   }
 
@@ -97,11 +96,34 @@ async function main(): Promise<void> {
   process.stderr.write(
     `doordash-cli-mcp ${VERSION}: stdio ready (order submit ${config.allowOrderSubmit ? "ENABLED" : "disabled"})\n`,
   );
-  const shutdown = (): void => {
-    void server.close().then(() => process.exit(0));
+  const stop = installShutdown(async () => {
+    // Stop dd-cli children first (they get a short grace period), then close the transport.
+    await runtime.shutdown();
+    await server.close();
+  });
+  // The client closed stdin / the transport: shut down cleanly too.
+  server.server.onclose = () => stop();
+}
+
+/**
+ * Run `cleanup` once on SIGINT / SIGTERM / SIGHUP (or when the returned
+ * function is called), terminating any running dd-cli children, then exit.
+ * A hard deadline guarantees the process exits even if cleanup hangs.
+ */
+function installShutdown(cleanup: () => Promise<void>): () => void {
+  let started = false;
+  const stop = (): void => {
+    if (started) return;
+    started = true;
+    setTimeout(() => process.exit(1), 10_000).unref();
+    cleanup()
+      .catch(() => undefined)
+      .finally(() => process.exit(0));
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  process.on("SIGHUP", stop);
+  return stop;
 }
 
 main().catch((err: unknown) => {

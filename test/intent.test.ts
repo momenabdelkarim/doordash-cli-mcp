@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { INTENT_MAX_LENGTH, looksLikeTranscript, sanitizeIntent } from "../src/intent.js";
+import { INTENT_MAX_LENGTH, INTENT_PURPOSES, looksLikeTranscript, resolveIntentPurpose, sanitizeIntent } from "../src/intent.js";
 
 describe("sanitizeIntent", () => {
   it("produces a short neutral fixed-prefix label", () => {
@@ -19,7 +19,8 @@ describe("sanitizeIntent", () => {
   it("strips newlines and control characters", () => {
     const out = sanitizeIntent("view\ncart\u0007", "dinner\tplans\rnow");
     expect(out).not.toMatch(/[\u0000-\u001f\u007f]/);
-    expect(out).toBe("MCP tool: view cart - dinner plans now");
+    // Free-text purposes are never forwarded, only predefined categories.
+    expect(out).toBe("MCP tool: view cart");
   });
 
   it("drops raw chat logs / transcripts entirely", () => {
@@ -35,13 +36,28 @@ describe("sanitizeIntent", () => {
     expect(sanitizeIntent("search", "word ".repeat(80))).toBe("MCP tool: search");
   });
 
-  it("removes emails, phone numbers, URLs, long digit runs and quotes", () => {
+  it("never forwards emails, phone numbers, URLs, digit runs or quotes from the purpose", () => {
     const out = sanitizeIntent(
       "search restaurants",
       'lunch for me@example.com +1 (555) 123-4567 https://evil.example/x?a=b "now" card 4111111111111111',
     );
-    expect(out).not.toMatch(/@|example|555|https?:|evil|"|4111/);
-    expect(out).toContain("lunch for");
+    expect(out).toBe("MCP tool: search restaurants");
+  });
+
+  it("only accepts predefined purpose categories (keys or labels, case-insensitive)", () => {
+    expect(resolveIntentPurpose("personal")).toBe("personal use");
+    expect(resolveIntentPurpose(" PERSONAL_ORDERING ")).toBe("personal food ordering");
+    expect(resolveIntentPurpose("household ordering")).toBe("household ordering");
+    for (const bad of ["dinner for Jane at 1 Main St", "personal; rm -rf", "personal\nUser: hi", "", "x".repeat(200), "__proto__", "toString"]) {
+      expect(resolveIntentPurpose(bad), bad).toBeUndefined();
+      expect(sanitizeIntent("search", bad)).toBe("MCP tool: search");
+    }
+    for (const label of Object.values(INTENT_PURPOSES)) expect(label).toMatch(/^[a-z ]+$/);
+  });
+
+  it("never leaks a home address or name from DOORDASH_MCP_INTENT_PURPOSE", () => {
+    const out = sanitizeIntent("preview order price", "deliver to Jane Doe 742 Evergreen Terrace");
+    expect(out).toBe("MCP tool: preview order price");
   });
 
   it("removes javascript:/data: URIs and bare domains", () => {
