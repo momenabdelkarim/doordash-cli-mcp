@@ -78,6 +78,10 @@ Only the exact string `true` enables an opt-in. Values such as `1`, `TRUE` or `y
 5. `dd_order_preview`. Show the user the items, total, delivery address and whether it is delivery or pickup.
 6. `dd_order_checkout_url`. Open the link and **check the cart, address, tip and payment method in DoorDash's checkout page** before you tap **Place Order**.
 
+## Agent skill
+
+[`skills/doordash/SKILL.md`](skills/doordash/SKILL.md) is a portable [Agent Skill](https://agentskills.io) for this server. It tells an agent what each `dd_*` tool does, the ordering flow above, the preview-freshness and no-retry rules, the error codes and how to troubleshoot sign-in. Copy or symlink the `skills/doordash` folder into your agent's skills directory (for Claude Code, `.claude/skills/` in a project or in your home directory).
+
 ## Install
 
 Requires Node.js 22.12 or later and a signed-in `dd-cli` (run `dd-cli login` once in a terminal; this server never runs it).
