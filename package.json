@@ -1,0 +1,43 @@
+{
+  "name": "doordash-cli-mcp",
+  "version": "0.1.0",
+  "description": "Local, single-user MCP server that safely wraps the DoorDash dd-cli binary (stdio + loopback-only HTTP).",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/momenabdelkarim/doordash-cli-mcp.git" },
+  "type": "module",
+  "private": true,
+  "bin": {
+    "doordash-cli-mcp": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').chmodSync('dist/index.js', 0o755)\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
+    "test": "vitest run",
+    "start": "node dist/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "doordash",
+    "dd-cli"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

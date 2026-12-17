@@ -1,0 +1,448 @@
+{
+  "_source": "Derived from offline `dd-cli <cmd> --help` captures of dd-cli v0.2.5 (option names only).",
+  "commands": {
+    "address add": {
+      "options": [
+        "address-type",
+        "delivery-instructions",
+        "description",
+        "intent",
+        "place-id",
+        "subpremise",
+        "yes"
+      ],
+      "required": [
+        "intent",
+        "place-id"
+      ],
+      "switches": [
+        "yes"
+      ]
+    },
+    "address find": {
+      "options": [
+        "intent",
+        "query"
+      ],
+      "required": [
+        "intent",
+        "query"
+      ],
+      "switches": []
+    },
+    "address list": {
+      "options": [
+        "beautify",
+        "intent"
+      ],
+      "required": [
+        "intent"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "address set": {
+      "options": [
+        "address-id",
+        "intent",
+        "yes"
+      ],
+      "required": [
+        "address-id",
+        "intent"
+      ],
+      "switches": [
+        "yes"
+      ]
+    },
+    "build-grocery-list": {
+      "options": [
+        "beautify",
+        "desired-mx-name",
+        "intent",
+        "items-json",
+        "servings",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "items-json"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "cart add-items": {
+      "options": [
+        "cart-uuid",
+        "fulfillment",
+        "group-cart",
+        "group-cart-url",
+        "guest-json",
+        "intent",
+        "items-json",
+        "menu-id",
+        "spend-limit-cents",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "items-json",
+        "menu-id",
+        "store-id"
+      ],
+      "switches": [
+        "group-cart"
+      ]
+    },
+    "cart delete": {
+      "options": [
+        "cart-uuid",
+        "intent"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent"
+      ],
+      "switches": []
+    },
+    "cart list": {
+      "options": [
+        "beautify",
+        "intent",
+        "store-id"
+      ],
+      "required": [
+        "intent"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "cart remove-item": {
+      "options": [
+        "cart-item-id",
+        "cart-uuid",
+        "intent"
+      ],
+      "required": [
+        "cart-item-id",
+        "cart-uuid",
+        "intent"
+      ],
+      "switches": []
+    },
+    "cart show": {
+      "options": [
+        "cart-uuid",
+        "intent"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent"
+      ],
+      "switches": []
+    },
+    "export-token": {
+      "options": [
+        "verbose"
+      ],
+      "required": [],
+      "switches": [
+        "verbose"
+      ]
+    },
+    "find-items": {
+      "options": [
+        "intent",
+        "query",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "query",
+        "store-id"
+      ],
+      "switches": []
+    },
+    "find-nearby-stores": {
+      "options": [
+        "address-id",
+        "beautify",
+        "intent",
+        "lat",
+        "lng",
+        "max",
+        "vertical"
+      ],
+      "required": [
+        "intent"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "item-details": {
+      "options": [
+        "intent",
+        "item-id",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "item-id",
+        "store-id"
+      ],
+      "switches": []
+    },
+    "login": {
+      "options": [
+        "verbose"
+      ],
+      "required": [],
+      "switches": [
+        "verbose"
+      ]
+    },
+    "menu": {
+      "options": [
+        "address-id",
+        "intent",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "store-id"
+      ],
+      "switches": []
+    },
+    "order checkout-url": {
+      "options": [
+        "cart-uuid",
+        "intent"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent"
+      ],
+      "switches": []
+    },
+    "order history": {
+      "options": [
+        "beautify",
+        "days",
+        "include-group-order",
+        "intent",
+        "max"
+      ],
+      "required": [
+        "intent"
+      ],
+      "switches": [
+        "beautify",
+        "include-group-order"
+      ]
+    },
+    "order preview": {
+      "options": [
+        "beautify",
+        "cart-uuid",
+        "fulfillment",
+        "include-work-benefits",
+        "intent",
+        "no-apply-credits",
+        "priority",
+        "scheduled-time",
+        "selected-budget-id"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent"
+      ],
+      "switches": [
+        "beautify",
+        "include-work-benefits",
+        "no-apply-credits",
+        "priority"
+      ]
+    },
+    "order receipt": {
+      "options": [
+        "beautify",
+        "intent",
+        "order-uuid"
+      ],
+      "required": [
+        "intent",
+        "order-uuid"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "order reorder": {
+      "options": [
+        "intent",
+        "order-uuid"
+      ],
+      "required": [
+        "intent",
+        "order-uuid"
+      ],
+      "switches": []
+    },
+    "order status": {
+      "options": [
+        "beautify",
+        "intent",
+        "order-uuid"
+      ],
+      "required": [
+        "intent",
+        "order-uuid"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "order submit": {
+      "options": [
+        "budget-id",
+        "cart-uuid",
+        "expense-code",
+        "expense-notes",
+        "fulfillment",
+        "intent",
+        "no-apply-credits",
+        "priority",
+        "scheduled-time",
+        "team-account-id",
+        "team-id",
+        "tip-cents",
+        "yes"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent"
+      ],
+      "switches": [
+        "no-apply-credits",
+        "priority",
+        "yes"
+      ]
+    },
+    "payment-method list": {
+      "options": [
+        "intent"
+      ],
+      "required": [
+        "intent"
+      ],
+      "switches": []
+    },
+    "promo apply": {
+      "options": [
+        "ad-group-id",
+        "ad-id",
+        "beautify",
+        "campaign-id",
+        "cart-uuid",
+        "intent",
+        "promo-code"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent",
+        "promo-code"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "promo list": {
+      "options": [
+        "beautify",
+        "intent",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "store-id"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "promo remove": {
+      "options": [
+        "ad-group-id",
+        "ad-id",
+        "beautify",
+        "campaign-id",
+        "cart-uuid",
+        "intent",
+        "promo-code"
+      ],
+      "required": [
+        "cart-uuid",
+        "intent",
+        "promo-code"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    },
+    "restaurant-item-details": {
+      "options": [
+        "address-id",
+        "intent",
+        "item-id",
+        "menu-id",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "item-id",
+        "menu-id",
+        "store-id"
+      ],
+      "switches": []
+    },
+    "search": {
+      "options": [
+        "address-id",
+        "dashpass-only",
+        "distance-preference",
+        "intent",
+        "lat",
+        "limit",
+        "lng",
+        "max-eta-minutes",
+        "price-tier",
+        "query"
+      ],
+      "required": [
+        "intent",
+        "query"
+      ],
+      "switches": [
+        "dashpass-only"
+      ]
+    },
+    "store-details": {
+      "options": [
+        "beautify",
+        "intent",
+        "store-id"
+      ],
+      "required": [
+        "intent",
+        "store-id"
+      ],
+      "switches": [
+        "beautify"
+      ]
+    }
+  }
+}
