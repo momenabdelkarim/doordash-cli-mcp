@@ -58,7 +58,10 @@ export type DdOutcome =
 
 const AUTH_HINT_RE = /login|log in|sign[- ]?in|expired|keychain|unauthori[sz]ed|forbidden|\bauth(?:_|\b|entication)/i;
 const TRANSPORT_FAILURE_RE =
-  /timeout|timed out|unreachable|rate_limited|bad_response|server|network|connection (?:reset|refused|error|closed)|econn|socket hang up|gateway|service unavailable|http 5\d\d|status 5\d\d/i;
+  /timeout|timed[ _-]?out|unreachable|rate_limited|bad_response|server|network|connection (?:reset|refused|error|closed)|econn|etimedout|enotfound|eai_again|ehostunreach|enetunreach|epipe|socket hang up|gateway|service unavailable|http 5\d\d|status 5\d\d/i;
+
+/** Placeholder `payloadFailure` returns when a failure carries no message at all. */
+export const NO_FAILURE_DETAILS = "no details were given";
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -103,17 +106,11 @@ function firstMessage(v: Record<string, unknown>): string | undefined {
  * reason, or undefined when the payload does not report a failure.
  */
 export function payloadFailure(value: unknown): string | undefined {
-  const records: Record<string, unknown>[] = [];
-  if (isRecord(value)) {
-    records.push(value);
-    const blocks = own(value, "blocks");
-    if (Array.isArray(blocks)) for (const b of blocks) if (isRecord(b)) records.push(b);
-  }
-  for (const r of records) {
+  for (const r of failureRecords(value)) {
     const failed = own(r, "success") === false || own(r, "isError") === true || present(own(r, "error")) || present(own(r, "errors"));
     if (!failed) continue;
     const msg = firstMessage(r);
-    return msg === undefined ? "no details were given" : redactedHead(msg.replace(/[\u0000-\u001f\u007f]+/g, " "), 300);
+    return msg === undefined ? NO_FAILURE_DETAILS : redactedHead(msg.replace(/[\u0000-\u001f\u007f]+/g, " "), 300);
   }
   return undefined;
 }
@@ -133,8 +130,93 @@ export function isAmbiguousPayload(value: unknown): boolean {
       const t = value.text;
       return typeof t !== "string" || t.trim() === "";
     }
+    // An MCP-envelope-shaped result with nothing in it: `{"content": []}`,
+    // `{"content": [], "isError": false}`, `{"structuredContent": {}}`.
+    if (keys.every((k) => ENVELOPE_KEYS.has(k))) {
+      const content = own(value, "content");
+      const structured = own(value, "structuredContent");
+      const emptyContent = content === undefined || (Array.isArray(content) && content.length === 0);
+      const emptyStructured = structured === undefined || structured === null || (isRecord(structured) && Object.keys(structured).length === 0);
+      return emptyContent && emptyStructured && own(value, "isError") !== true;
+    }
   }
   return false;
+}
+
+const ENVELOPE_KEYS: ReadonlySet<string> = new Set(["content", "structuredContent", "isError", "_meta"]);
+
+/** Records of a payload that can carry failure details: the value itself and its text `blocks`. */
+function failureRecords(value: unknown): Record<string, unknown>[] {
+  const records: Record<string, unknown>[] = [];
+  if (isRecord(value)) {
+    records.push(value);
+    const blocks = own(value, "blocks");
+    if (Array.isArray(blocks)) for (const b of blocks) if (isRecord(b)) records.push(b);
+  }
+  return records;
+}
+
+/** Error codes a payload states: `code`, `error_code`, `error.code`, `errors[].code` and object-valued `errors.*.code`. */
+function errorCodes(value: unknown): string[] {
+  const codes: string[] = [];
+  const add = (v: unknown): void => {
+    if (typeof v === "string" && v.trim() !== "") codes.push(v);
+  };
+  const fromEntry = (e: unknown): void => {
+    if (isRecord(e)) {
+      add(own(e, "code"));
+      add(own(e, "error_code"));
+    }
+  };
+  for (const r of failureRecords(value)) {
+    add(own(r, "code"));
+    add(own(r, "error_code"));
+    fromEntry(own(r, "error"));
+    const errors = own(r, "errors");
+    if (Array.isArray(errors)) for (const e of errors) fromEntry(e);
+    else if (isRecord(errors)) for (const k of Object.keys(errors)) fromEntry(errors[k]);
+  }
+  return codes;
+}
+
+/** Free text of a text-only result (`{text}`, `{blocks:[{text}…]}`). */
+function textBlocks(value: unknown): string[] {
+  const out: string[] = [];
+  if (typeof value === "string") out.push(value);
+  for (const r of failureRecords(value)) {
+    const t = own(r, "text");
+    if (typeof t === "string") out.push(t);
+  }
+  return out.map((t) => redactedHead(t.replace(/[\u0000-\u001f\u007f]+/g, " "), 300)).filter((t) => t !== "");
+}
+
+export interface FailureDescription {
+  /** Best human-readable reason (already redacted), or undefined when nothing was said. */
+  readonly message: string | undefined;
+  /** Plain-identifier error codes (already passed through `safeErrorCode`). */
+  readonly codes: readonly string[];
+  /** Everything the transport / auth classifiers should look at. */
+  readonly diagnostics: string;
+  /** No message, text or code anywhere: the failure is entirely empty. */
+  readonly empty: boolean;
+}
+
+/**
+ * Describe a failure from the outer envelope AND the inner payload. An
+ * outer envelope that only says `isError: true` never hides the inner
+ * error: the outer message is used only when it is substantive, then the
+ * inner one, then any text blocks. The classifier input covers all of them
+ * plus every stated error code.
+ */
+export function describeFailure(outer: unknown, value: unknown): FailureDescription {
+  const outerMsg = outer !== undefined ? payloadFailure(outer) : undefined;
+  const innerMsg = payloadFailure(value);
+  const substantive = (m: string | undefined): m is string => m !== undefined && m !== NO_FAILURE_DETAILS;
+  const texts = textBlocks(value);
+  const codes = [...new Set([...errorCodes(outer), ...errorCodes(value)].map(safeErrorCode))];
+  const message = [outerMsg, innerMsg].find(substantive) ?? texts[0] ?? outerMsg ?? innerMsg;
+  const diagnostics = [outerMsg, innerMsg, ...texts, ...codes].filter((x): x is string => x !== undefined).join(" ");
+  return { message, codes, diagnostics, empty: !substantive(message) && codes.length === 0 };
 }
 
 /** All free text of a text-only result (`{text}` or `{blocks:[{text}…]}`), or undefined if it carries structure. */
@@ -303,11 +385,16 @@ export class Runtime {
 
     if (r.exitCode === 0 && parsed && !parsed.isError) {
       const data = this.sanitize(parsed.value, cmd);
-      const failure = payloadFailure(parsed.value);
-      if (failure !== undefined) {
+      if (payloadFailure(parsed.value) !== undefined) {
+        const f = describeFailure(undefined, parsed.value);
+        const failure = (f.message ?? NO_FAILURE_DETAILS) + (f.codes.length > 0 ? ` (code=${f.codes.join(",")})` : "");
         // An exit-0 failure that reads like a transport error may still have landed server-side.
-        if (cmd.mutating && TRANSPORT_FAILURE_RE.test(failure)) {
+        if (cmd.mutating && TRANSPORT_FAILURE_RE.test(f.diagnostics)) {
           return { ...unknownIfMutating(`exited 0 but reported a transport-level failure (${this.scrubText(failure)})`), data };
+        }
+        // A mutation that failed without saying anything at all: we cannot tell whether it was applied.
+        if (cmd.mutating && f.empty) {
+          return { ...unknownIfMutating("exited 0 but reported a failure with no details"), data };
         }
         return {
           ok: false,
@@ -342,15 +429,19 @@ export class Runtime {
     if (stderrError?.code) parts.push(`code=${safeErrorCode(stderrError.code)}`);
     if (stderrError?.message) parts.push(this.scrubText(redactedHead(stderrError.message, 500)));
     else if (!parsed && r.stderr.trim()) parts.push(this.scrubText(redactedTail(r.stderr, 500)));
-    else if (parsed) {
-      // The outer envelope's error is never discarded in favour of structuredContent.
-      const failure = (parsed.outer ? payloadFailure(parsed.outer) : undefined) ?? payloadFailure(parsed.value);
-      if (failure !== undefined) parts.push(this.scrubText(failure));
+    // The outer envelope's error is never discarded in favour of structuredContent, and an
+    // outer `isError: true` with no message of its own never hides the inner error.
+    const parsedFailure = parsed ? describeFailure(parsed.outer, parsed.value) : undefined;
+    if (!stderrError?.message && parsed && parsedFailure) {
+      if (!stderrError?.code && parsedFailure.codes.length > 0) parts.push(`code=${parsedFailure.codes.join(",")}`);
+      if (parsedFailure.message !== undefined) parts.push(this.scrubText(parsedFailure.message));
     }
-    const parsedFailure = parsed ? ((parsed.outer ? payloadFailure(parsed.outer) : undefined) ?? payloadFailure(parsed.value) ?? "") : "";
-    const rawDiagnostics = `${stderrError?.code ?? ""} ${stderrError?.message ?? ""} ${parsed ? parsedFailure : r.stderr}`;
-    // A mutation that failed with a transport-level error may still have landed server-side.
-    const unknownOutcome = cmd.mutating && TRANSPORT_FAILURE_RE.test(rawDiagnostics);
+    const rawDiagnostics = `${stderrError?.code ?? ""} ${stderrError?.message ?? ""} ${parsedFailure ? parsedFailure.diagnostics : ""} ${r.stderr}`;
+    // Nothing at all to go on: no stderr, no message, no text, no code.
+    const noDetails =
+      !stderrError?.code && !stderrError?.message && r.stderr.trim() === "" && (parsedFailure === undefined || parsedFailure.empty);
+    // A mutation that failed with a transport-level error, or without saying anything, may still have landed server-side.
+    const unknownOutcome = cmd.mutating && (TRANSPORT_FAILURE_RE.test(rawDiagnostics) || noDetails);
     if (unknownOutcome) {
       parts.unshift("UNKNOWN_OUTCOME:");
       parts.push("The change MAY have been applied. Do NOT retry automatically; inspect state first.");

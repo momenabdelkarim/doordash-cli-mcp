@@ -474,7 +474,8 @@ const cartList = defineTool({
   async handler(a, { runtime, signal }) {
     const args = a.store_id === undefined ? [] : [opt("store-id", str(a.store_id))];
     const outcome = await runtime.exec({ command: ["cart", "list"], args, intentAction: "list open carts", mutating: false }, signal);
-    const notes = outcome.ok && noteGroupCarts(runtime, outcome.data) ? [GROUP_CART_NOTE] : [];
+    // When the list was filtered to one store, any group cart in it belongs to that store.
+    const notes = outcome.ok && noteGroupCarts(runtime, outcome.data, undefined, a.store_id) ? [GROUP_CART_NOTE] : [];
     return fromOutcome(outcome, notes);
   },
 });
@@ -571,10 +572,12 @@ const cartUpdateItem = defineTool({
       );
       // Step 1 must be a clean, positively successful removal before step 2 runs.
       if (!removed.ok) {
+        // Never claim the cart is unchanged when the removal may have landed (timeout, transport error, empty result).
+        const unknown = removed.unknownOutcome || /UNKNOWN_OUTCOME|timed?[ _-]?out|may have (?:been|partly) applied/i.test(removed.message);
         return errorResult(
-          removed.unknownOutcome
-            ? `UNKNOWN_OUTCOME: the removal step's outcome is unknown, so nothing was re-added. ${removed.message}`
-            : `Update aborted: the removal step failed, so nothing was re-added and the cart should be unchanged. ${removed.message}`,
+          unknown
+            ? `UNKNOWN_OUTCOME: the removal step's outcome is unknown, so nothing was re-added and it was NOT retried. The line MAY have been removed: check dd_cart_show before doing anything else. ${removed.message}`
+            : `Update aborted: the removal step was refused, so nothing was re-added. Check dd_cart_show to confirm the line is still there before trying again. ${removed.message}`,
           removed.data,
         );
       }

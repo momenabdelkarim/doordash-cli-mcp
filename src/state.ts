@@ -13,6 +13,15 @@ export function canonicalCartId(cartUuid: string): string {
   return cartUuid.trim().toLowerCase();
 }
 
+/**
+ * Store ids are compared as trimmed strings; a purely numeric id loses its
+ * leading zeros (`"077"`, `77` and `" 77 "` are the same store).
+ */
+export function canonicalStoreId(storeId: string | number): string {
+  const id = String(storeId).trim();
+  return /^\d+$/.test(id) ? id.replace(/^0+(?=\d)/, "") : id;
+}
+
 export interface PreviewOptions {
   readonly scheduledTime?: string | undefined;
   readonly fulfillment?: "delivery" | "pickup" | undefined;
@@ -118,11 +127,11 @@ export class GroupCarts {
   }
 
   hasStore(storeId: string | number): boolean {
-    return this.stores.has(String(storeId).trim());
+    return this.stores.has(canonicalStoreId(storeId));
   }
 
   markStore(storeId: string | number): void {
-    const id = String(storeId).trim();
+    const id = canonicalStoreId(storeId);
     if (id !== "") this.stores.add(id);
   }
 }

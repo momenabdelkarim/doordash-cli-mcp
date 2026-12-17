@@ -1,4 +1,4 @@
-import { canonicalCartId, type QuoteSummary } from "./state.js";
+import { canonicalCartId, canonicalStoreId, type QuoteSummary } from "./state.js";
 import { payloadFailure } from "./runtime.js";
 
 /**
@@ -94,25 +94,28 @@ export function scanGroupCarts(value: unknown): GroupCartScan {
   const ids = new Set<string>();
   const stores = new Set<string>();
   let found = false;
-  const walk = (v: unknown, depth: number): void => {
+  // `inheritedStore`: the nearest ancestor's store id, so a marked cart nested
+  // under (or beside) a record that names the store is attributed to it.
+  const walk = (v: unknown, depth: number, inheritedStore: string | undefined): void => {
     if (depth > MAX_SCAN_DEPTH) return;
     if (Array.isArray(v)) {
-      for (const x of v) walk(x, depth + 1);
+      for (const x of v) walk(x, depth + 1, inheritedStore);
       return;
     }
     if (!isRecord(v)) return;
+    const ownStore = recordStoreId(v);
+    const store = ownStore ?? inheritedStore;
     let marked = false;
     for (const [k, x] of Object.entries(v)) if (isGroupMarker(k, x)) marked = true;
     if (marked) {
       found = true;
       const id = recordCartId(v);
       if (id !== undefined) ids.add(id);
-      const store = recordStoreId(v);
-      if (store !== undefined) stores.add(store.trim());
+      if (store !== undefined) stores.add(canonicalStoreId(store));
     }
-    for (const x of Object.values(v)) walk(x, depth + 1);
+    for (const x of Object.values(v)) walk(x, depth + 1, store);
   };
-  walk(value, 0);
+  walk(value, 0, undefined);
   return { found, cartIds: [...ids], storeIds: [...stores] };
 }
 
@@ -178,26 +181,36 @@ export function isBudgetValue(key: string, value: unknown): boolean {
  * budget-like KEY with a non-empty value, or a payment-related key
  * (`payment_method_type`, `funding_source`, `budget_type`, …) whose STRING
  * value names a work / corporate / company budget or benefit
- * (case-insensitive).
+ * (case-insensitive), at any depth below that key (nested objects and
+ * arrays inherit the payment context).
  */
 export function mentionsBudget(value: unknown): boolean {
   let found = false;
-  const walk = (v: unknown, depth: number): void => {
+  // `inPaymentContext`: some ancestor key is payment-related, so a nested
+  // string (`payment_method: {type: "WORK_BUDGET"}`, `payment_method_types:
+  // ["WORK_BUDGET"]`, `payment_methods: [{type: "WORK_BUDGET"}]`) counts too.
+  const walk = (v: unknown, depth: number, inPaymentContext: boolean): void => {
     if (found || depth > MAX_SCAN_DEPTH) return;
+    if (typeof v === "string") {
+      if (inPaymentContext && v.trim() !== "" && BUDGET_VALUE_RE.test(normaliseValue(v))) found = true;
+      return;
+    }
     if (Array.isArray(v)) {
-      for (const x of v) walk(x, depth + 1);
+      for (const x of v) walk(x, depth + 1, inPaymentContext);
       return;
     }
     if (!isRecord(v)) return;
     for (const [k, x] of Object.entries(v)) {
-      if ((BUDGET_KEY_RE.test(normaliseKey(k)) && nonEmpty(x)) || isBudgetValue(k, x)) {
+      const nk = normaliseKey(k);
+      if (BUDGET_KEY_RE.test(nk) && nonEmpty(x)) {
         found = true;
         return;
       }
-      walk(x, depth + 1);
+      walk(x, depth + 1, inPaymentContext || PAYMENT_CONTEXT_KEY_RE.test(nk));
+      if (found) return;
     }
   };
-  walk(value, 0);
+  walk(value, 0, false);
   return found;
 }
 
@@ -234,16 +247,18 @@ function fulfillmentOf(cart: Record<string, unknown>): "delivery" | "pickup" | "
   return fromType ?? fromFlag;
 }
 
-/** Keys that hold the cart's own id directly on a record. */
-const CART_ID_KEYS = ["cart_uuid", "cart_id", "order_cart_id", "order_cart_uuid"] as const;
-/** Sub-objects that ARE the cart (their `id` / `uuid` is the cart id). */
-const CART_OBJECT_KEYS = ["cart", "order_cart"] as const;
+/** Keys (normalised to snake case, so `cartUuid` counts) that hold the cart's own id directly on a record. */
+const CART_ID_KEYS: ReadonlySet<string> = new Set(["cart_uuid", "cart_id", "order_cart_id", "order_cart_uuid"]);
+/** Sub-objects (normalised keys) that ARE the cart: their `id` / `uuid` is the cart id. */
+const CART_OBJECT_KEYS: ReadonlySet<string> = new Set(["cart", "order_cart", "store_order_cart"]);
+/** Keys (normalised) of a cart object that hold its id. */
+const CART_OBJECT_ID_KEYS: ReadonlySet<string> = new Set(["id", "uuid", ...CART_ID_KEYS]);
 
 /**
  * Every cart identifier the preview payload states: `cart_uuid` /
- * `cart_id` / `order_cart_id` on the payload, its `quote` and the
- * quote's `store_order_cart`, plus `id` / `uuid` / `cart_uuid` / `cart_id`
- * of a `cart` / `order_cart` object at either level.
+ * `cart_id` / `order_cart_id` (any casing, e.g. `cartUuid`) on the payload
+ * and its `quote`, plus `id` / `uuid` / `cart_uuid` / `cart_id` of a
+ * `cart` / `order_cart` / `store_order_cart` object at either level.
  */
 export function quoteCartIds(data: Record<string, unknown>): string[] {
   const ids: string[] = [];
@@ -252,19 +267,18 @@ export function quoteCartIds(data: Record<string, unknown>): string[] {
     if (id !== undefined) ids.push(id);
   };
   const fromRecord = (r: Record<string, unknown>): void => {
-    for (const k of CART_ID_KEYS) add(own(r, k));
-    for (const k of CART_OBJECT_KEYS) {
-      const c = own(r, k);
-      if (isRecord(c)) for (const ck of ["id", "uuid", "cart_uuid", "cart_id"]) add(own(c, ck));
+    for (const k of Object.keys(r)) {
+      const nk = normaliseKey(k);
+      const v = r[k];
+      if (CART_ID_KEYS.has(nk)) add(v);
+      else if (CART_OBJECT_KEYS.has(nk) && isRecord(v)) {
+        for (const ck of Object.keys(v)) if (CART_OBJECT_ID_KEYS.has(normaliseKey(ck))) add(v[ck]);
+      }
     }
   };
   fromRecord(data);
   const quote = own(data, "quote");
-  if (isRecord(quote)) {
-    fromRecord(quote);
-    const soc = own(quote, "store_order_cart");
-    if (isRecord(soc)) for (const k of CART_ID_KEYS) add(own(soc, k));
-  }
+  if (isRecord(quote)) fromRecord(quote);
   return ids;
 }
 

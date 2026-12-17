@@ -176,10 +176,11 @@ const QUOTED_BEARER_RE = /(["'])Bearer\s+(?!\[REDACTED)[^"'\r\n]*\1/gi;
  * `passwd` or `api_key` (`client_secret_value`, `db_password_hash`,
  * `token_value`, …). A quoted value is redacted in full, up to its closing
  * quote (so `"Bearer abc def"` or `'secret value'` cannot leak a word);
- * an unquoted value up to the next separator.
+ * an unquoted value up to the next separator. JSON that was itself escaped
+ * into a string (`{\"access_token\": \"…\"}` in raw stderr) is covered too.
  */
 const SECRET_ASSIGN_RE =
-  /\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key)[A-Za-z0-9_-]*|x-api-key)(["']?\s*[:=]\s*)(?!["']?\[REDACTED)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s"',;}]+)/gi;
+  /\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key)[A-Za-z0-9_-]*|x-api-key)(\\?["']?\s*[:=]\s*)(?!\\?["']?\[REDACTED)(\\"(?:(?!\\")[^\r\n])*(?:\\")?|"(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s"'\\,;}]+)/gi;
 /**
  * Header-style credentials whose value may contain spaces or several
  * `k=v;` pairs (`Cookie`, `Authorization: Basic …`): redact to the end of
@@ -188,6 +189,7 @@ const SECRET_ASSIGN_RE =
 const HEADER_SECRET_RE = /\b((?:set-)?cookie|(?:proxy-)?authorization)(["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\r\n"]+/gi;
 
 function redactAssignedValue(_m: string, name: string, sep: string, value: string): string {
+  if (value.startsWith('\\"')) return `${name}${sep}\\"[REDACTED]\\"`;
   const q = value[0];
   if (q === '"' || q === "'") return `${name}${sep}${q}[REDACTED]${q}`;
   return `${name}${sep}[REDACTED]`;
@@ -400,8 +402,8 @@ function isErrorContainerKey(key: string | undefined): boolean {
  * Prototype-sensitive keys (`__proto__`, `constructor`, `prototype`) are
  * dropped and every output property is defined as an own data property, so
  * untrusted JSON cannot shadow or pollute a prototype. Error codes
- * (`error.code`, `errors[].code`, `error_code`) are kept only when they are
- * plain identifiers after redaction.
+ * (`error.code`, `errors[].code`, `errors.<name>.code`, `error_code`) are
+ * kept only when they are plain identifiers after redaction.
  */
 export function sanitizePayload(value: unknown, options: SanitizeOptions, depth = 0): unknown {
   return sanitizeInner(value, options, depth, undefined);
@@ -444,7 +446,9 @@ function sanitizeInner(value: unknown, options: SanitizeOptions, depth: number, 
         defineOwn(out, safeKey, safeErrorCode(v));
         continue;
       }
-      defineOwn(out, safeKey, sanitizeInner(v, options, depth + 1, key));
+      // Inside an error container, nested entries stay in error context, so
+      // object-valued `errors: {item: {code}}` gets the same code allowlist.
+      defineOwn(out, safeKey, sanitizeInner(v, options, depth + 1, inError && !isErrorContainerKey(key) ? parentKey : key));
     }
     return out;
   }
